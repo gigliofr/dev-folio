@@ -1,209 +1,228 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 
 	"devfolio/backend/internal/domain"
 	"devfolio/backend/internal/store"
+
+	"github.com/gigliofr/gokit/httpx"
 )
 
-func (s *Server) handleHealth(responseWriter http.ResponseWriter, _ *http.Request) {
-	s.writeJSON(responseWriter, http.StatusOK, map[string]string{
-		"status":  "ok",
-		"service": "devfolio-api",
-	})
-}
-
-func (s *Server) handleSite(responseWriter http.ResponseWriter, request *http.Request) {
-	switch request.Method {
-	case http.MethodGet:
-		s.writeJSON(responseWriter, http.StatusOK, s.store.Site())
-	case http.MethodPut:
-		if !s.requireAdmin(responseWriter, request) {
-			return
-		}
-		var payload domain.Site
-		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
-			s.writeJSON(responseWriter, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-			return
-		}
-		s.writeJSON(responseWriter, http.StatusOK, s.store.UpdateSite(payload))
-	default:
-		methodNotAllowed(responseWriter, http.MethodGet, http.MethodPut)
+// publicCache imposta la cache solo per i visitatori: le risposte all'admin
+// (che possono contenere bozze) non vanno mai in cache.
+func (s *Server) publicCache(w http.ResponseWriter, r *http.Request) bool {
+	if s.isAdmin(r) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		return true
 	}
+	w.Header().Set("Cache-Control", "public, max-age=300, s-maxage=3600")
+	w.Header().Add("Vary", "Authorization")
+	return false
 }
 
-func (s *Server) handleStats(responseWriter http.ResponseWriter, _ *http.Request) {
-	s.writeJSON(responseWriter, http.StatusOK, s.store.Stats())
-}
+// --- Sito (white-label) ---
 
-func (s *Server) handleSkills(responseWriter http.ResponseWriter, request *http.Request) {
-	switch request.Method {
-	case http.MethodGet:
-		s.writeJSON(responseWriter, http.StatusOK, s.store.Skills())
-	case http.MethodPut:
-		if !s.requireAdmin(responseWriter, request) {
-			return
-		}
-		var payload []string
-		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
-			s.writeJSON(responseWriter, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-			return
-		}
-		s.writeJSON(responseWriter, http.StatusOK, s.store.UpdateSkills(payload))
-	default:
-		methodNotAllowed(responseWriter, http.MethodGet, http.MethodPut)
+func (s *Server) handleGetSite(w http.ResponseWriter, r *http.Request) {
+	admin := s.publicCache(w, r)
+	site := s.store.Site()
+	if err := site.Normalize(); err != nil {
+		// Documento vecchio o incompleto: si mostra comunque con i default del tema.
+		site.Theme = domain.DefaultTheme()
 	}
-}
-
-func (s *Server) handleProjects(responseWriter http.ResponseWriter, request *http.Request) {
-	switch request.Method {
-	case http.MethodGet:
-		// Cache public project lists for 1 hour (CDN can cache longer)
-		responseWriter.Header().Set("Cache-Control", "public, max-age=3600, s-maxage=86400")
-		featuredOnly := request.URL.Query().Get("featured") == "true"
-		statusFilter := strings.TrimSpace(request.URL.Query().Get("status"))
-		s.writeJSON(responseWriter, http.StatusOK, s.store.ListProjects(featuredOnly, statusFilter))
-	case http.MethodPost:
-		if !s.requireAdmin(responseWriter, request) {
-			return
-		}
-		var payload domain.Project
-		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
-			s.writeJSON(responseWriter, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-			return
-		}
-		s.writeJSON(responseWriter, http.StatusCreated, s.store.CreateProject(payload))
-	default:
-		methodNotAllowed(responseWriter, http.MethodGet, http.MethodPost)
-	}
-}
-
-func (s *Server) handleProjectBySlug(responseWriter http.ResponseWriter, request *http.Request) {
-	slug := strings.TrimPrefix(request.URL.Path, "/api/v1/projects/")
-	if slug == "" || strings.Contains(slug, "/") {
-		http.NotFound(responseWriter, request)
+	if admin && lang(r) == "" {
+		httpx.JSON(w, http.StatusOK, site)
 		return
 	}
-
-	switch request.Method {
-	case http.MethodGet:
-		// Cache individual project pages for 1 hour
-		responseWriter.Header().Set("Cache-Control", "public, max-age=3600, s-maxage=86400")
-		project, found := s.store.GetProject(slug)
-		if !found {
-			http.NotFound(responseWriter, request)
-			return
-		}
-		s.writeJSON(responseWriter, http.StatusOK, project)
-	case http.MethodPut:
-		if !s.requireAdmin(responseWriter, request) {
-			return
-		}
-		var payload domain.Project
-		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
-			s.writeJSON(responseWriter, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-			return
-		}
-		updated, err := s.store.UpdateProject(slug, payload)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				http.NotFound(responseWriter, request)
-				return
-			}
-			s.writeJSON(responseWriter, http.StatusInternalServerError, map[string]string{"error": "could not update project"})
-			return
-		}
-		s.writeJSON(responseWriter, http.StatusOK, updated)
-	case http.MethodDelete:
-		if !s.requireAdmin(responseWriter, request) {
-			return
-		}
-		if !s.store.DeleteProject(slug) {
-			http.NotFound(responseWriter, request)
-			return
-		}
-		responseWriter.WriteHeader(http.StatusNoContent)
-	default:
-		methodNotAllowed(responseWriter, http.MethodGet, http.MethodPut, http.MethodDelete)
-	}
+	httpx.JSON(w, http.StatusOK, site.Localized(langOr(r, site.Locales.Default)))
 }
 
-func (s *Server) handlePosts(responseWriter http.ResponseWriter, request *http.Request) {
-	switch request.Method {
-	case http.MethodGet:
-		// Cache posts list for 1 hour
-		responseWriter.Header().Set("Cache-Control", "public, max-age=3600, s-maxage=86400")
-		s.writeJSON(responseWriter, http.StatusOK, s.store.ListPosts())
-	case http.MethodPost:
-		if !s.requireAdmin(responseWriter, request) {
-			return
-		}
-		var payload domain.Post
-		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
-			s.writeJSON(responseWriter, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-			return
-		}
-		s.writeJSON(responseWriter, http.StatusCreated, s.store.CreatePost(payload))
-	default:
-		methodNotAllowed(responseWriter, http.MethodGet, http.MethodPost)
-	}
-}
-
-func (s *Server) handlePostBySlug(responseWriter http.ResponseWriter, request *http.Request) {
-	slug := strings.TrimPrefix(request.URL.Path, "/api/v1/posts/")
-	if slug == "" || strings.Contains(slug, "/") {
-		http.NotFound(responseWriter, request)
+func (s *Server) handlePutSite(w http.ResponseWriter, r *http.Request) {
+	var site domain.Site
+	if !decode(w, r, &site) {
 		return
 	}
-
-	switch request.Method {
-	case http.MethodGet:
-		// Cache individual post for 1 hour
-		responseWriter.Header().Set("Cache-Control", "public, max-age=3600, s-maxage=86400")
-		post, found := s.store.GetPost(slug)
-		if !found {
-			http.NotFound(responseWriter, request)
-			return
-		}
-		s.writeJSON(responseWriter, http.StatusOK, post)
-	case http.MethodPut:
-		if !s.requireAdmin(responseWriter, request) {
-			return
-		}
-		var payload domain.Post
-		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
-			s.writeJSON(responseWriter, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-			return
-		}
-		updated, err := s.store.UpdatePost(slug, payload)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				http.NotFound(responseWriter, request)
-				return
-			}
-			s.writeJSON(responseWriter, http.StatusInternalServerError, map[string]string{"error": "could not update post"})
-			return
-		}
-		s.writeJSON(responseWriter, http.StatusOK, updated)
-	case http.MethodDelete:
-		if !s.requireAdmin(responseWriter, request) {
-			return
-		}
-		if !s.store.DeletePost(slug) {
-			http.NotFound(responseWriter, request)
-			return
-		}
-		responseWriter.WriteHeader(http.StatusNoContent)
-	default:
-		methodNotAllowed(responseWriter, http.MethodGet, http.MethodPut, http.MethodDelete)
+	if validationError(w, site.Normalize()) {
+		return
 	}
+	httpx.JSON(w, http.StatusOK, s.store.UpdateSite(site))
 }
 
-func methodNotAllowed(responseWriter http.ResponseWriter, allowed ...string) {
-	responseWriter.Header().Set("Allow", strings.Join(allowed, ", "))
-	responseWriter.WriteHeader(http.StatusMethodNotAllowed)
+func langOr(r *http.Request, def string) string {
+	if l := lang(r); l != "" {
+		return l
+	}
+	return def
+}
+
+// --- Statistiche e competenze ---
+
+func (s *Server) handleGetStats(w http.ResponseWriter, r *http.Request) {
+	s.publicCache(w, r)
+	httpx.JSON(w, http.StatusOK, s.store.Stats())
+}
+
+func (s *Server) handlePutStats(w http.ResponseWriter, r *http.Request) {
+	var stats []domain.Stat
+	if !decode(w, r, &stats) {
+		return
+	}
+	httpx.JSON(w, http.StatusOK, s.store.UpdateStats(stats))
+}
+
+func (s *Server) handleGetSkills(w http.ResponseWriter, r *http.Request) {
+	s.publicCache(w, r)
+	httpx.JSON(w, http.StatusOK, s.store.Skills())
+}
+
+func (s *Server) handlePutSkills(w http.ResponseWriter, r *http.Request) {
+	var skills []string
+	if !decode(w, r, &skills) {
+		return
+	}
+	clean := make([]string, 0, len(skills))
+	for _, sk := range skills {
+		if sk = strings.TrimSpace(sk); sk != "" {
+			clean = append(clean, sk)
+		}
+	}
+	httpx.JSON(w, http.StatusOK, s.store.UpdateSkills(clean))
+}
+
+// --- Progetti ---
+
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	admin := s.publicCache(w, r)
+	q := r.URL.Query()
+	status := strings.TrimSpace(q.Get("status"))
+	if !admin {
+		// I visitatori vedono solo i progetti pubblicati.
+		status = "published"
+	}
+	l := lang(r)
+	projects := s.store.ListProjects(q.Get("featured") == "true", status)
+	out := make([]domain.Project, 0, len(projects))
+	for _, p := range projects {
+		if admin && l == "" {
+			out = append(out, p)
+		} else {
+			out = append(out, p.Localized(l))
+		}
+	}
+	httpx.JSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
+	admin := s.publicCache(w, r)
+	p, found := s.store.GetProject(r.PathValue("slug"))
+	if !found || (!admin && p.Status != "published") {
+		httpx.Error(w, http.StatusNotFound, "progetto non trovato")
+		return
+	}
+	if admin && lang(r) == "" {
+		httpx.JSON(w, http.StatusOK, p)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, p.Localized(lang(r)))
+}
+
+func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
+	var p domain.Project
+	if !decode(w, r, &p) || validationError(w, p.Validate()) {
+		return
+	}
+	httpx.JSON(w, http.StatusCreated, s.store.CreateProject(p))
+}
+
+func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
+	var p domain.Project
+	if !decode(w, r, &p) || validationError(w, p.Validate()) {
+		return
+	}
+	updated, err := s.store.UpdateProject(r.PathValue("slug"), p)
+	if writeStoreError(w, err, "progetto non trovato") {
+		return
+	}
+	httpx.JSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
+	if !s.store.DeleteProject(r.PathValue("slug")) {
+		httpx.Error(w, http.StatusNotFound, "progetto non trovato")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- Articoli ---
+
+func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request) {
+	admin := s.publicCache(w, r)
+	l := lang(r)
+	posts := s.store.ListPosts()
+	out := make([]domain.Post, 0, len(posts))
+	for _, p := range posts {
+		if admin && l == "" {
+			out = append(out, p)
+		} else {
+			out = append(out, p.Localized(l))
+		}
+	}
+	httpx.JSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleGetPost(w http.ResponseWriter, r *http.Request) {
+	admin := s.publicCache(w, r)
+	p, found := s.store.GetPost(r.PathValue("slug"))
+	if !found {
+		httpx.Error(w, http.StatusNotFound, "articolo non trovato")
+		return
+	}
+	if admin && lang(r) == "" {
+		httpx.JSON(w, http.StatusOK, p)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, p.Localized(lang(r)))
+}
+
+func (s *Server) handleCreatePost(w http.ResponseWriter, r *http.Request) {
+	var p domain.Post
+	if !decode(w, r, &p) || validationError(w, p.Validate()) {
+		return
+	}
+	httpx.JSON(w, http.StatusCreated, s.store.CreatePost(p))
+}
+
+func (s *Server) handleUpdatePost(w http.ResponseWriter, r *http.Request) {
+	var p domain.Post
+	if !decode(w, r, &p) || validationError(w, p.Validate()) {
+		return
+	}
+	updated, err := s.store.UpdatePost(r.PathValue("slug"), p)
+	if writeStoreError(w, err, "articolo non trovato") {
+		return
+	}
+	httpx.JSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeletePost(w http.ResponseWriter, r *http.Request) {
+	if !s.store.DeletePost(r.PathValue("slug")) {
+		httpx.Error(w, http.StatusNotFound, "articolo non trovato")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeStoreError(w http.ResponseWriter, err error, notFound string) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, store.ErrNotFound):
+		httpx.Error(w, http.StatusNotFound, notFound)
+	default:
+		httpx.Error(w, http.StatusInternalServerError, "salvataggio non riuscito")
+	}
+	return true
 }

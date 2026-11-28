@@ -2,55 +2,37 @@ package server
 
 import (
 	"errors"
-	"encoding/json"
 	"net/http"
+
+	"github.com/gigliofr/gokit/httpx"
 )
 
 func (s *Server) handleContact(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-		return
-	}
-
 	var req ContactRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+	if !decode(w, r, &req) {
 		return
 	}
-
-	submission, err := s.contactService.Submit(req.Name, req.Email, req.Message)
-	if err != nil {
-		status := http.StatusInternalServerError
-		message := "could not save submission"
-		switch {
-		case errors.Is(err, ErrContactInvalid):
-			status = http.StatusBadRequest
-			message = "name, email, and message are required"
-		case errors.Is(err, ErrContactRateLimit):
-			status = http.StatusTooManyRequests
-			message = "too many submissions from this email, please try again later"
-		case errors.Is(err, ErrContactNotify):
-			status = http.StatusBadGateway
-			message = "message saved but email notification failed"
-		}
-		s.writeJSON(w, status, map[string]string{"error": message})
+	if req.Website != "" {
+		// Honeypot compilato: si risponde come se fosse andato tutto bene.
+		httpx.JSON(w, http.StatusCreated, map[string]string{"message": "submission received"})
 		return
 	}
-
-	s.writeJSON(w, http.StatusCreated, map[string]string{"message": "submission received", "name": submission.Name})
+	submission, err := s.contacts.Submit(req)
+	switch {
+	case errors.Is(err, ErrContactInvalid):
+		httpx.ErrorCode(w, http.StatusBadRequest, "invalid", "nome, email valida e messaggio sono obbligatori")
+	case errors.Is(err, ErrContactRateLimit):
+		httpx.ErrorCode(w, http.StatusTooManyRequests, "rate_limited", "troppi messaggi da questa email, riprova più tardi")
+	case err != nil:
+		s.log.Error("salvataggio contatto fallito", "err", err)
+		httpx.ErrorCode(w, http.StatusInternalServerError, "store", "impossibile salvare il messaggio")
+	default:
+		httpx.JSON(w, http.StatusCreated, map[string]string{"message": "submission received", "name": submission.Name})
+	}
 }
 
-func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-		return
-	}
-
-	// Require admin authentication
-	if !s.requireAdmin(w, r) {
-		return
-	}
-
-	submissions := s.contactService.List()
-	s.writeJSON(w, http.StatusOK, map[string]any{"submissions": submissions, "count": len(submissions)})
+func (s *Server) handleListContacts(w http.ResponseWriter, _ *http.Request) {
+	submissions := s.contacts.List()
+	w.Header().Set("Cache-Control", "private, no-store")
+	httpx.JSON(w, http.StatusOK, map[string]any{"submissions": submissions, "count": len(submissions)})
 }

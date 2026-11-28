@@ -6,9 +6,25 @@ func Seed() domain.Data {
 	return domain.Data{
 		Site: domain.Site{
 			Name:        "DevFolio",
-			Tagline:     "Developer portfolio platform",
+			Tagline:     "Portfolio per sviluppatori",
 			Description: "Portfolio digitale personalizzabile per sviluppatori, con base modulare e pronta per il white-label.",
-			Accent:      "#1a56db",
+			Owner: domain.Owner{
+				Name:     "Nome Cognome",
+				Role:     "Software engineer",
+				Bio:      "Progetto e realizzo applicazioni web affidabili, dal backend all'interfaccia.",
+				Location: "Italia",
+			},
+			Theme:          domain.DefaultTheme(),
+			Social:         []domain.SocialLink{{Kind: "github", Label: "GitHub", URL: "https://github.com"}},
+			HiddenSections: []string{},
+			Locales:        domain.Locales{Default: "it", Enabled: []string{"it", "en"}},
+			Translations: map[string]domain.SiteText{
+				"en": {
+					Tagline:     "Developer portfolio",
+					Description: "A customizable digital portfolio for developers, modular and ready for white-label.",
+					Bio:         "I design and build reliable web applications, from the backend to the interface.",
+				},
+			},
 		},
 		Projects: []domain.Project{
 			{
@@ -23,6 +39,7 @@ func Seed() domain.Data {
 				Image:            "https://images.unsplash.com/photo-1517694712202-14dd9538aa97?auto=format&fit=crop&w=1400&q=80",
 				LiveURL:          "https://example.com",
 				GitHubURL:        "https://github.com/gigliofr",
+				Translations:     map[string]domain.ProjectText{"en": {DescriptionShort: "White-label base for developer portfolios with reusable components and a brandable theme.", DescriptionLong: "A starting point for professional portfolios, with a modular layout, structured content and a design system built to be rebranded quickly."}},
 			},
 			{
 				Title:            "Content Hub",
@@ -35,6 +52,7 @@ func Seed() domain.Data {
 				Year:             "2026",
 				Image:            "https://images.unsplash.com/photo-1498050108023-c5249f4df085?auto=format&fit=crop&w=1400&q=80",
 				GitHubURL:        "https://github.com/gigliofr",
+				Translations:     map[string]domain.ProjectText{"en": {DescriptionShort: "Editorial layer for technical articles, SEO content and publishing workflows.", DescriptionLong: "A project for publishing technical articles and updates, with pagination, tagging and a structure ready to grow into a full CMS."}},
 			},
 			{
 				Title:            "Admin Console",
@@ -46,6 +64,7 @@ func Seed() domain.Data {
 				Featured:         false,
 				Year:             "2026",
 				Image:            "https://images.unsplash.com/photo-1555066931-4365d14bab8c?auto=format&fit=crop&w=1400&q=80",
+				Translations:     map[string]domain.ProjectText{"en": {DescriptionShort: "Admin interface with CRUD, settings and editing flows.", DescriptionLong: "The admin console is the project's control room: projects, articles, media and brand settings, without touching code."}},
 			},
 		},
 		Posts: []domain.Post{
@@ -120,10 +139,10 @@ func Seed() domain.Data {
 			},
 		},
 		Stats: []domain.Stat{
-			{Label: "Reusable modules", Value: "12+"},
-			{Label: "Target Lighthouse", Value: "90+"},
-			{Label: "Brand-ready layers", Value: "3"},
-			{Label: "Content types", Value: "4"},
+			{Label: "Moduli riusabili", Value: "12+"},
+			{Label: "Obiettivo Lighthouse", Value: "90+"},
+			{Label: "Livelli di brand", Value: "3"},
+			{Label: "Tipi di contenuto", Value: "4"},
 		},
 		Skills: []string{"Next.js", "TypeScript", "React", "Tailwind CSS", "Payload CMS", "PostgreSQL", "GitHub API", "SEO"},
 	}

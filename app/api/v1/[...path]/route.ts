@@ -1,0 +1,12 @@
+import { proxy } from '@/lib/proxy';
+
+export const dynamic = 'force-dynamic';
+
+type Context = { params: { path: string[] } };
+
+function handler(request: Request, { params }: Context) {
+  const path = params.path.map(encodeURIComponent).join('/');
+  return proxy(request, `/api/v1/${path}`);
+}
+
+export { handler as GET, handler as POST, handler as PUT, handler as DELETE, handler as PATCH };

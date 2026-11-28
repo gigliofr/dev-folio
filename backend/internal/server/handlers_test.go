@@ -2,883 +2,665 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"net/url"
+	"strings"
+	"sync"
 	"testing"
 
 	"devfolio/backend/internal/data"
 	"devfolio/backend/internal/domain"
+	"devfolio/backend/internal/githubimport"
 	"devfolio/backend/internal/store"
+
+	"github.com/gigliofr/gokit/authx"
+	"github.com/gigliofr/gokit/oauthx"
+	"github.com/gigliofr/gokit/storagex"
 )
 
-// newTestServer returns a test server with an in-memory store
-func newTestServer() *Server {
-	repo := store.New(data.Seed())
-	return New(repo)
+const testSecret = "test-secret-key-for-jwt-0123456789abcdef"
+
+// --- Fakes ---
+
+type fakeNotifier struct {
+	mu   sync.Mutex
+	msgs []string
 }
 
-// Helper to make HTTP requests to test server
-func makeRequest(t *testing.T, server *Server, method, path string, body interface{}, authToken string) (*httptest.ResponseRecorder, error) {
-	var reqBody []byte
-	var err error
+func (f *fakeNotifier) Notify(_ context.Context, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.msgs = append(f.msgs, text)
+	return nil
+}
 
+type fakeMailer struct {
+	mu   sync.Mutex
+	sent []string
+}
+
+func (f *fakeMailer) Send(to, subject, _, html string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, to+"|"+subject+"|"+html)
+	return nil
+}
+
+type fakeProvider struct{ user oauthx.User }
+
+func (p fakeProvider) Name() string { return "google" }
+func (p fakeProvider) AuthURL(state, _ string) string {
+	return "https://idp.example.com/auth?state=" + url.QueryEscape(state)
+}
+func (p fakeProvider) Exchange(context.Context, string, string) (*oauthx.Token, error) {
+	return &oauthx.Token{AccessToken: "x"}, nil
+}
+func (p fakeProvider) User(context.Context, *oauthx.Token) (*oauthx.User, error) {
+	u := p.user
+	return &u, nil
+}
+
+type testEnv struct {
+	srv    *Server
+	repo   *store.Store
+	notify *fakeNotifier
+	mail   *fakeMailer
+}
+
+func newTestEnv(t *testing.T, mutate ...func(*Config)) *testEnv {
+	t.Helper()
+	hash, err := authx.HashPassword("testpass123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := storagex.NewLocal(t.TempDir(), storagex.Policy{
+		AllowedExt: []string{".jpg", ".png", ".webp", ".gif", ".pdf"}, MaxBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &testEnv{repo: store.New(data.Seed()), notify: &fakeNotifier{}, mail: &fakeMailer{}}
+	cfg := Config{
+		JWTSecret:         testSecret,
+		AdminUser:         "testadmin",
+		AdminPasswordHash: hash,
+		AdminEmails:       []string{"owner@example.com"},
+		PublicURL:         "https://portfolio.example.com",
+		AllowedOrigins:    []string{"https://portfolio.example.com"},
+		Files:             files,
+		MaxUploadMB:       1,
+		ContactTo:         "owner@example.com",
+		Mailer:            env.mail,
+		Notifier:          env.notify,
+		SyncNotify:        true,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	for _, m := range mutate {
+		m(&cfg)
+	}
+	env.srv, err = New(env.repo, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func (e *testEnv) do(t *testing.T, method, path string, body any, token string, headers ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	var rd io.Reader
 	if body != nil {
-		reqBody, err = json.Marshal(body)
+		b, err := json.Marshal(body)
 		if err != nil {
-			t.Fatalf("Failed to marshal request body: %v", err)
+			t.Fatal(err)
+		}
+		rd = bytes.NewReader(b)
+	}
+	req := httptest.NewRequest(method, path, rd)
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	w := httptest.NewRecorder()
+	e.srv.ServeHTTP(w, req)
+	return w
+}
+
+func (e *testEnv) login(t *testing.T) (string, *http.Cookie) {
+	t.Helper()
+	w := e.do(t, http.MethodPost, "/api/v1/admin/login", map[string]string{"username": "testadmin", "password": "testpass123"}, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("login: status %d %s", w.Code, w.Body)
+	}
+	var resp tokenResponse
+	decodeBody(t, w, &resp)
+	if resp.Token == "" {
+		t.Fatal("login: token vuoto")
+	}
+	return resp.Token, refreshCookie(w)
+}
+
+func refreshCookie(w *httptest.ResponseRecorder) *http.Cookie {
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "devfolio_refresh" {
+			return c
+		}
+	}
+	return nil
+}
+
+func decodeBody(t *testing.T, w *httptest.ResponseRecorder, dst any) {
+	t.Helper()
+	if err := json.Unmarshal(w.Body.Bytes(), dst); err != nil {
+		t.Fatalf("risposta non JSON (%d): %v — %s", w.Code, err, w.Body)
+	}
+}
+
+func expect(t *testing.T, w *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	if w.Code != status {
+		t.Fatalf("status %d, atteso %d: %s", w.Code, status, w.Body)
+	}
+}
+
+// --- Base ---
+
+func TestHealthAndSecurityHeaders(t *testing.T) {
+	e := newTestEnv(t)
+	w := e.do(t, http.MethodGet, "/health", nil, "")
+	expect(t, w, http.StatusOK)
+	for _, h := range []string{"X-Content-Type-Options", "X-Frame-Options", "Content-Security-Policy"} {
+		if w.Header().Get(h) == "" {
+			t.Errorf("header %s mancante", h)
+		}
+	}
+	if w.Header().Get("X-Request-Id") == "" && w.Header().Get("X-Request-ID") == "" {
+		t.Log("request id non esposto (ok)")
+	}
+}
+
+func TestCORS(t *testing.T) {
+	e := newTestEnv(t)
+	w := e.do(t, http.MethodGet, "/api/v1/site", nil, "", "Origin", "https://portfolio.example.com")
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://portfolio.example.com" {
+		t.Errorf("origine ammessa: header %q", got)
+	}
+	w = e.do(t, http.MethodGet, "/api/v1/site", nil, "", "Origin", "https://evil.example")
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("origine non ammessa ha ricevuto %q", got)
+	}
+}
+
+func TestMethodNotAllowed(t *testing.T) {
+	e := newTestEnv(t)
+	expect(t, e.do(t, http.MethodPatch, "/api/v1/projects", nil, ""), http.StatusMethodNotAllowed)
+}
+
+// --- Autenticazione ---
+
+func TestAdminLoginRefreshLogout(t *testing.T) {
+	e := newTestEnv(t)
+	expect(t, e.do(t, http.MethodPost, "/api/v1/admin/login", map[string]string{"username": "testadmin", "password": "sbagliata"}, ""), http.StatusUnauthorized)
+
+	token, rc := e.login(t)
+	if rc == nil || !rc.HttpOnly || rc.Path != "/api/v1/admin" {
+		t.Fatalf("cookie di refresh non valido: %+v", rc)
+	}
+	if strings.Contains(e.do(t, http.MethodPost, "/api/v1/admin/login", map[string]string{"username": "testadmin", "password": "testpass123"}, "").Body.String(), rc.Value) {
+		t.Fatal("il refresh token non deve comparire nel JSON")
+	}
+
+	w := e.do(t, http.MethodGet, "/api/v1/admin/me", nil, token)
+	expect(t, w, http.StatusOK)
+	var me map[string]string
+	decodeBody(t, w, &me)
+	if me["subject"] != "testadmin" || me["method"] != "password" {
+		t.Errorf("me = %v", me)
+	}
+
+	// Il refresh token non vale come access token.
+	expect(t, e.do(t, http.MethodGet, "/api/v1/admin/me", nil, rc.Value), http.StatusUnauthorized)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/refresh", nil)
+	req.AddCookie(rc)
+	rw := httptest.NewRecorder()
+	e.srv.ServeHTTP(rw, req)
+	expect(t, rw, http.StatusOK)
+	var refreshed tokenResponse
+	decodeBody(t, rw, &refreshed)
+	expect(t, e.do(t, http.MethodGet, "/api/v1/admin/me", nil, refreshed.Token), http.StatusOK)
+
+	expect(t, e.do(t, http.MethodPost, "/api/v1/admin/refresh", nil, ""), http.StatusUnauthorized)
+
+	lw := e.do(t, http.MethodPost, "/api/v1/admin/logout", nil, "")
+	expect(t, lw, http.StatusNoContent)
+	if c := refreshCookie(lw); c == nil || c.MaxAge >= 0 {
+		t.Errorf("logout non cancella il cookie: %+v", c)
+	}
+}
+
+func TestAdminLockout(t *testing.T) {
+	e := newTestEnv(t)
+	for i := 0; i < 5; i++ {
+		e.do(t, http.MethodPost, "/api/v1/admin/login", map[string]string{"username": "testadmin", "password": "x"}, "", "X-Forwarded-For", "10.0.0."+string(rune('1'+i)))
+	}
+	w := e.do(t, http.MethodPost, "/api/v1/admin/login", map[string]string{"username": "testadmin", "password": "testpass123"}, "", "X-Forwarded-For", "10.0.1.1")
+	expect(t, w, http.StatusTooManyRequests)
+	if w.Header().Get("Retry-After") == "" {
+		t.Error("Retry-After mancante")
+	}
+}
+
+func TestNoFailOpenWithoutCredentials(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.AdminUser, c.AdminPasswordHash, c.AdminEmails = "", "", nil })
+	expect(t, e.do(t, http.MethodPost, "/api/v1/projects", domain.Project{Title: "X"}, ""), http.StatusUnauthorized)
+	expect(t, e.do(t, http.MethodPost, "/api/v1/admin/login", map[string]string{"username": "", "password": ""}, ""), http.StatusUnauthorized)
+
+	w := e.do(t, http.MethodGet, "/api/v1/admin/providers", nil, "")
+	var p map[string]any
+	decodeBody(t, w, &p)
+	if p["password"] != false {
+		t.Errorf("providers = %v", p)
+	}
+}
+
+func TestProtectedEndpointsRequireToken(t *testing.T) {
+	e := newTestEnv(t)
+	for _, c := range []struct{ method, path string }{
+		{http.MethodPut, "/api/v1/site"}, {http.MethodPut, "/api/v1/stats"}, {http.MethodPut, "/api/v1/skills"},
+		{http.MethodPost, "/api/v1/projects"}, {http.MethodPut, "/api/v1/projects/devfolio-core"}, {http.MethodDelete, "/api/v1/projects/devfolio-core"},
+		{http.MethodPost, "/api/v1/posts"}, {http.MethodDelete, "/api/v1/posts/design-system-minimo"},
+		{http.MethodGet, "/api/v1/contact"}, {http.MethodPost, "/api/v1/upload"}, {http.MethodPost, "/api/v1/admin/import/github"},
+		{http.MethodGet, "/api/v1/admin/me"},
+	} {
+		w := e.do(t, c.method, c.path, map[string]string{}, "not-a-token")
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s: status %d", c.method, c.path, w.Code)
+		}
+	}
+}
+
+func TestOAuthLogin(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		user     oauthx.User
+		redirect string
+		session  bool
+	}{
+		{"autorizzato", oauthx.User{Email: "Owner@Example.com", EmailVerified: true, Name: "Owner"}, "https://portfolio.example.com/admin", true},
+		{"email non verificata", oauthx.User{Email: "owner@example.com"}, "https://portfolio.example.com/admin?error=forbidden", false},
+		{"email non ammessa", oauthx.User{Email: "intruso@example.com", EmailVerified: true}, "https://portfolio.example.com/admin?error=forbidden", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, func(c *Config) { c.OAuth = []oauthx.Provider{fakeProvider{user: tc.user}} })
+
+			start := e.do(t, http.MethodGet, "/api/v1/admin/oauth/start/google", nil, "")
+			expect(t, start, http.StatusFound)
+			loc, _ := url.Parse(start.Header().Get("Location"))
+			state := loc.Query().Get("state")
+
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/oauth/callback/google?code=abc&state="+url.QueryEscape(state), nil)
+			for _, c := range start.Result().Cookies() {
+				req.AddCookie(c)
+			}
+			w := httptest.NewRecorder()
+			e.srv.ServeHTTP(w, req)
+			expect(t, w, http.StatusFound)
+			if got := w.Header().Get("Location"); got != tc.redirect {
+				t.Errorf("redirect %q, atteso %q", got, tc.redirect)
+			}
+			if (refreshCookie(w) != nil) != tc.session {
+				t.Errorf("sessione creata = %v", refreshCookie(w) != nil)
+			}
+		})
+	}
+}
+
+func TestOAuthStateRequired(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) {
+		c.OAuth = []oauthx.Provider{fakeProvider{user: oauthx.User{Email: "owner@example.com", EmailVerified: true}}}
+	})
+	w := e.do(t, http.MethodGet, "/api/v1/admin/oauth/callback/google?code=abc&state=forged", nil, "")
+	expect(t, w, http.StatusFound)
+	if refreshCookie(w) != nil || !strings.Contains(w.Header().Get("Location"), "error=oauth") {
+		t.Fatalf("callback senza state valido accettato: %s", w.Header().Get("Location"))
+	}
+	var p map[string]any
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/admin/providers", nil, ""), &p)
+	if ps, _ := p["providers"].([]any); len(ps) != 1 || ps[0] != "google" {
+		t.Errorf("providers = %v", p)
+	}
+}
+
+// --- Sito white-label e lingue ---
+
+func TestSiteLocalizationAndUpdate(t *testing.T) {
+	e := newTestEnv(t)
+	var it, en domain.Site
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/site", nil, ""), &it)
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/site?lang=en", nil, ""), &en)
+	if it.Tagline == en.Tagline || en.Tagline != "Developer portfolio" {
+		t.Errorf("traduzione non applicata: it=%q en=%q", it.Tagline, en.Tagline)
+	}
+	if it.Translations != nil || it.Theme.FontSans == "" {
+		t.Errorf("risposta pubblica inattesa: %+v", it)
+	}
+
+	token, _ := e.login(t)
+	var raw domain.Site
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/site", nil, token), &raw)
+	if raw.Translations["en"].Tagline == "" {
+		t.Fatal("l'admin deve ricevere le traduzioni")
+	}
+
+	raw.Name = "Studio Rossi"
+	raw.Theme.Accent = "#FF5500"
+	raw.Theme.FontDisplay = "Fraunces"
+	w := e.do(t, http.MethodPut, "/api/v1/site", raw, token)
+	expect(t, w, http.StatusOK)
+	var saved domain.Site
+	decodeBody(t, w, &saved)
+	if saved.Theme.Accent != "#ff5500" || saved.Accent != "#ff5500" || saved.Name != "Studio Rossi" {
+		t.Errorf("salvataggio = %+v", saved.Theme)
+	}
+
+	for name, bad := range map[string]func(*domain.Site){
+		"accento":    func(s *domain.Site) { s.Theme.Accent = "red" },
+		"font":       func(s *domain.Site) { s.Theme.FontSans = "Comic Sans" },
+		"social":     func(s *domain.Site) { s.Social = []domain.SocialLink{{Kind: "x", URL: "javascript:alert(1)"}} },
+		"lingua":     func(s *domain.Site) { s.Locales = domain.Locales{Default: "fr", Enabled: []string{"fr"}} },
+		"sezione":    func(s *domain.Site) { s.HiddenSections = []string{"shop"} },
+		"nome vuoto": func(s *domain.Site) { s.Name = "" },
+	} {
+		s := saved
+		s.Social = append([]domain.SocialLink(nil), saved.Social...)
+		bad(&s)
+		if w := e.do(t, http.MethodPut, "/api/v1/site", s, token); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d", name, w.Code)
+		}
+	}
+	// Campi sconosciuti rifiutati (gokit/httpx.Decode).
+	expect(t, e.do(t, http.MethodPut, "/api/v1/site", map[string]any{"name": "X", "isAdmin": true}, token), http.StatusBadRequest)
+}
+
+func TestStatsAndSkills(t *testing.T) {
+	e := newTestEnv(t)
+	token, _ := e.login(t)
+	expect(t, e.do(t, http.MethodPut, "/api/v1/stats", []domain.Stat{{Label: "Anni", Value: "15"}}, token), http.StatusOK)
+	var stats []domain.Stat
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/stats", nil, ""), &stats)
+	if len(stats) != 1 || stats[0].Value != "15" {
+		t.Errorf("stats = %v", stats)
+	}
+	expect(t, e.do(t, http.MethodPut, "/api/v1/skills", []string{" Go ", "", "Java"}, token), http.StatusOK)
+	var skills []string
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/skills", nil, ""), &skills)
+	if strings.Join(skills, ",") != "Go,Java" {
+		t.Errorf("skills = %v", skills)
+	}
+}
+
+// --- Progetti e articoli ---
+
+func TestProjectsVisibility(t *testing.T) {
+	e := newTestEnv(t)
+	var public []domain.Project
+	w := e.do(t, http.MethodGet, "/api/v1/projects", nil, "")
+	decodeBody(t, w, &public)
+	for _, p := range public {
+		if p.Status != "published" {
+			t.Errorf("bozza visibile al pubblico: %s", p.Slug)
+		}
+	}
+	if !strings.Contains(w.Header().Get("Cache-Control"), "public") {
+		t.Error("le liste pubbliche devono essere in cache")
+	}
+	// Chiedere esplicitamente le bozze senza token non serve.
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/projects?status=draft", nil, ""), &public)
+	for _, p := range public {
+		if p.Status != "published" {
+			t.Errorf("filtro status aggirato: %s", p.Slug)
+		}
+	}
+	expect(t, e.do(t, http.MethodGet, "/api/v1/projects/admin-console", nil, ""), http.StatusNotFound)
+
+	token, _ := e.login(t)
+	var all []domain.Project
+	w = e.do(t, http.MethodGet, "/api/v1/projects", nil, token)
+	decodeBody(t, w, &all)
+	if len(all) <= len(public) || w.Header().Get("Cache-Control") != "private, no-store" {
+		t.Errorf("admin: %d progetti, cache %q", len(all), w.Header().Get("Cache-Control"))
+	}
+	expect(t, e.do(t, http.MethodGet, "/api/v1/projects/admin-console", nil, token), http.StatusOK)
+
+	var en domain.Project
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/projects/devfolio-core?lang=en", nil, ""), &en)
+	if !strings.HasPrefix(en.DescriptionShort, "White-label base") || en.Translations != nil {
+		t.Errorf("progetto in inglese = %q", en.DescriptionShort)
+	}
+}
+
+func TestProjectCRUD(t *testing.T) {
+	e := newTestEnv(t)
+	token, _ := e.login(t)
+
+	expect(t, e.do(t, http.MethodPost, "/api/v1/projects", domain.Project{Title: ""}, token), http.StatusBadRequest)
+	expect(t, e.do(t, http.MethodPost, "/api/v1/projects", domain.Project{Title: "X", LiveURL: "javascript:alert(1)"}, token), http.StatusBadRequest)
+	expect(t, e.do(t, http.MethodPost, "/api/v1/projects", domain.Project{Title: "X", Status: "boh"}, token), http.StatusBadRequest)
+
+	w := e.do(t, http.MethodPost, "/api/v1/projects", domain.Project{Title: "Nuovo Progetto", Image: "/uploads/a.png",
+		Translations: map[string]domain.ProjectText{"en": {Title: "New Project"}}}, token)
+	expect(t, w, http.StatusCreated)
+	var created domain.Project
+	decodeBody(t, w, &created)
+	if created.Slug == "" || created.Status != "draft" {
+		t.Fatalf("creato = %+v", created)
+	}
+	var dup domain.Project
+	decodeBody(t, e.do(t, http.MethodPost, "/api/v1/projects", domain.Project{Title: "Nuovo Progetto"}, token), &dup)
+	if dup.Slug == created.Slug {
+		t.Error("slug duplicato")
+	}
+
+	created.Status = "published"
+	expect(t, e.do(t, http.MethodPut, "/api/v1/projects/"+created.Slug, created, token), http.StatusOK)
+	var en domain.Project
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/projects/"+created.Slug+"?lang=en", nil, ""), &en)
+	if en.Title != "New Project" {
+		t.Errorf("titolo inglese = %q", en.Title)
+	}
+	expect(t, e.do(t, http.MethodPut, "/api/v1/projects/inesistente", created, token), http.StatusNotFound)
+	expect(t, e.do(t, http.MethodDelete, "/api/v1/projects/"+created.Slug, nil, token), http.StatusNoContent)
+	expect(t, e.do(t, http.MethodDelete, "/api/v1/projects/"+created.Slug, nil, token), http.StatusNotFound)
+}
+
+func TestPostCRUD(t *testing.T) {
+	e := newTestEnv(t)
+	token, _ := e.login(t)
+	w := e.do(t, http.MethodPost, "/api/v1/posts", domain.Post{Title: "Ciao", Excerpt: "it",
+		Translations: map[string]domain.PostText{"en": {Title: "Hello"}}}, token)
+	expect(t, w, http.StatusCreated)
+	var p domain.Post
+	decodeBody(t, w, &p)
+
+	var en domain.Post
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/posts/"+p.Slug+"?lang=en", nil, ""), &en)
+	if en.Title != "Hello" || en.Excerpt != "it" {
+		t.Errorf("post en = %+v", en)
+	}
+	p.Excerpt = "aggiornato"
+	expect(t, e.do(t, http.MethodPut, "/api/v1/posts/"+p.Slug, p, token), http.StatusOK)
+	expect(t, e.do(t, http.MethodDelete, "/api/v1/posts/"+p.Slug, nil, token), http.StatusNoContent)
+	expect(t, e.do(t, http.MethodGet, "/api/v1/posts/"+p.Slug, nil, ""), http.StatusNotFound)
+}
+
+// --- Contatti ---
+
+func TestContactFlow(t *testing.T) {
+	e := newTestEnv(t)
+	for _, bad := range []ContactRequest{
+		{Name: "", Email: "a@b.it", Message: "x"},
+		{Name: "A", Email: "non-email", Message: "x"},
+		{Name: "A", Email: "Nome <a@b.it>", Message: "x"},
+		{Name: "A\r\nBcc: x@y.z", Email: "a@b.it", Message: "x"},
+		{Name: "A", Email: "a@b.it", Message: strings.Repeat("x", maxContactMessage+1)},
+	} {
+		if w := e.do(t, http.MethodPost, "/api/v1/contact", bad, "", "X-Forwarded-For", "198.51.100."+string(rune('1'+len(bad.Message)%9))); w.Code != http.StatusBadRequest {
+			t.Errorf("%+v: status %d", bad.Name, w.Code)
 		}
 	}
 
-	req := httptest.NewRequest(method, path, bytes.NewReader(reqBody))
-	req.Header.Set("Content-Type", "application/json")
-
-	if authToken != "" {
-		req.Header.Set("Authorization", "Bearer "+authToken)
+	expect(t, e.do(t, http.MethodPost, "/api/v1/contact", ContactRequest{Name: "Mario", Email: "mario@example.com", Message: "Ciao <b>!</b>"}, ""), http.StatusCreated)
+	if len(e.notify.msgs) != 1 || !strings.Contains(e.notify.msgs[0], "Mario") {
+		t.Errorf("telegram = %v", e.notify.msgs)
+	}
+	if len(e.mail.sent) != 1 || !strings.HasPrefix(e.mail.sent[0], "owner@example.com|") || !strings.Contains(e.mail.sent[0], "&lt;b&gt;") {
+		t.Errorf("email = %v", e.mail.sent)
 	}
 
+	// Honeypot: risposta positiva, nessun salvataggio né notifica.
+	expect(t, e.do(t, http.MethodPost, "/api/v1/contact", ContactRequest{Name: "Bot", Email: "bot@example.com", Message: "spam", Website: "http://spam"}, ""), http.StatusCreated)
+	if len(e.notify.msgs) != 1 {
+		t.Error("il honeypot non deve notificare")
+	}
+
+	token, _ := e.login(t)
+	var list struct {
+		Count int `json:"count"`
+	}
+	decodeBody(t, e.do(t, http.MethodGet, "/api/v1/contact", nil, token), &list)
+	if list.Count != 1 {
+		t.Errorf("contatti salvati = %d", list.Count)
+	}
+}
+
+func TestContactRateLimitPerEmail(t *testing.T) {
+	e := newTestEnv(t)
+	for i := 0; i < 5; i++ {
+		ip := "192.0.2." + string(rune('1'+i))
+		expect(t, e.do(t, http.MethodPost, "/api/v1/contact", ContactRequest{Name: "A", Email: "spam@example.com", Message: "x"}, "", "X-Forwarded-For", ip), http.StatusCreated)
+	}
+	expect(t, e.do(t, http.MethodPost, "/api/v1/contact", ContactRequest{Name: "A", Email: "SPAM@example.com", Message: "x"}, "", "X-Forwarded-For", "198.51.100.1"), http.StatusTooManyRequests)
+}
+
+func TestContactRateLimitPerIP(t *testing.T) {
+	e := newTestEnv(t)
+	var last int
+	for i := 0; i < 6; i++ {
+		last = e.do(t, http.MethodPost, "/api/v1/contact", ContactRequest{Name: "A", Email: "u" + string(rune('a'+i)) + "@example.com", Message: "x"}, "", "X-Forwarded-For", "203.0.113.9").Code
+	}
+	if last != http.StatusTooManyRequests {
+		t.Errorf("sesta richiesta dallo stesso IP: %d", last)
+	}
+}
+
+// --- Upload ---
+
+func upload(t *testing.T, e *testEnv, token, name string, content []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", name)
+	_, _ = fw.Write(content)
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/upload", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
-	server.ServeHTTP(w, req)
-
-	return w, nil
+	e.srv.ServeHTTP(w, req)
+	return w
 }
 
-// ============ Health Check Tests ============
-func TestHandleHealth(t *testing.T) {
-	server := newTestServer()
+var pngHeader = []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00")
 
-	w, _ := makeRequest(t, server, http.MethodGet, "/health", nil, "")
+func TestUploadAndServe(t *testing.T) {
+	e := newTestEnv(t)
+	token, _ := e.login(t)
 
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected status 200, got %d", w.Code)
+	w := upload(t, e, token, "../../foto.png", pngHeader)
+	expect(t, w, http.StatusCreated)
+	var res map[string]string
+	decodeBody(t, w, &res)
+	if !strings.HasPrefix(res["url"], "/uploads/") || !strings.HasSuffix(res["url"], ".png") || strings.Contains(res["url"], "foto") {
+		t.Fatalf("url = %q", res["url"])
+	}
+	got := e.do(t, http.MethodGet, res["url"], nil, "")
+	expect(t, got, http.StatusOK)
+	if got.Header().Get("Content-Type") != "image/png" || !bytes.Equal(got.Body.Bytes(), pngHeader) {
+		t.Errorf("file servito: %q", got.Header().Get("Content-Type"))
 	}
 
-	var resp map[string]string
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-		t.Fatalf("Failed to decode response: %v", err)
+	pdf := upload(t, e, token, "cv.pdf", []byte("%PDF-1.7\n1 0 obj\n"))
+	expect(t, pdf, http.StatusCreated)
+	decodeBody(t, pdf, &res)
+	if g := e.do(t, http.MethodGet, res["url"], nil, ""); g.Header().Get("Content-Type") != "application/pdf" {
+		t.Errorf("pdf servito come %q", g.Header().Get("Content-Type"))
 	}
 
-	if resp["status"] != "ok" {
-		t.Errorf("Expected status 'ok', got '%s'", resp["status"])
-	}
+	// Il contenuto decide, non l'estensione: HTML/SVG travestiti da immagine sono rifiutati.
+	expect(t, upload(t, e, token, "x.png", []byte("<html><script>alert(1)</script></html>")), http.StatusUnsupportedMediaType)
+	expect(t, upload(t, e, token, "x.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)), http.StatusUnsupportedMediaType)
+	expect(t, upload(t, e, token, "big.png", append(pngHeader, make([]byte, 3<<20)...)), http.StatusRequestEntityTooLarge)
+
+	expect(t, e.do(t, http.MethodGet, "/uploads/..%2f..%2fetc%2fpasswd", nil, ""), http.StatusNotFound)
+	expect(t, e.do(t, http.MethodGet, "/uploads/inesistente.png", nil, ""), http.StatusNotFound)
 }
 
-// ============ Login Tests ============
-func TestAdminLogin(t *testing.T) {
-	// Set up environment
-	os.Setenv("DEVFOLIO_ADMIN_USER", "testadmin")
-	os.Setenv("DEVFOLIO_ADMIN_PASS", "testpass123")
-	os.Setenv("DEVFOLIO_JWT_SECRET", "test-secret-key-for-jwt")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_USER")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_PASS")
-	defer os.Unsetenv("DEVFOLIO_JWT_SECRET")
+// --- Import GitHub ---
 
-	server := newTestServer()
-
-	tests := []struct {
-		name           string
-		username       string
-		password       string
-		expectedStatus int
-		shouldHaveToken bool
-	}{
-		{
-			name:             "Valid credentials",
-			username:         "testadmin",
-			password:         "testpass123",
-			expectedStatus:   http.StatusOK,
-			shouldHaveToken:  true,
-		},
-		{
-			name:             "Invalid username",
-			username:         "wronguser",
-			password:         "testpass123",
-			expectedStatus:   http.StatusUnauthorized,
-			shouldHaveToken:  false,
-		},
-		{
-			name:             "Invalid password",
-			username:         "testadmin",
-			password:         "wrongpass",
-			expectedStatus:   http.StatusUnauthorized,
-			shouldHaveToken:  false,
-		},
-		{
-			name:             "Empty credentials",
-			username:         "",
-			password:         "",
-			expectedStatus:   http.StatusUnauthorized,
-			shouldHaveToken:  false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			payload := loginRequest{
-				Username: tt.username,
-				Password: tt.password,
-			}
-
-			w, _ := makeRequest(t, server, http.MethodPost, "/api/v1/admin/login", payload, "")
-
-			if w.Code != tt.expectedStatus {
-				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
-			}
-
-			if tt.shouldHaveToken {
-				var resp loginResponse
-				if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-					t.Fatalf("Failed to decode response: %v", err)
-				}
-				if resp.Token == "" {
-					t.Error("Expected token in response, got empty string")
-				}
-			}
+func TestGitHubImport(t *testing.T) {
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/users/ghost/repos" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path != "/users/gigliofr/repos" {
+			t.Errorf("path inatteso %s", r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode([]githubimport.Repo{
+			{Name: "mana-wise", Description: "Analizzatore di mazzi", HTMLURL: "https://github.com/gigliofr/mana-wise", Language: "Go", Topics: []string{"mtg", "go"}, Homepage: "https://manawise.example"},
+			{Name: "quota-zero", HTMLURL: "https://github.com/gigliofr/quota-zero", Language: "Go"},
+			{Name: "fork-di-altro", HTMLURL: "https://github.com/gigliofr/fork-di-altro", Fork: true},
+			{Name: "vecchio", HTMLURL: "https://github.com/gigliofr/vecchio", Archived: true},
+			{Name: "Rinominato", HTMLURL: "https://github.com/gigliofr/devfolio-core"},
 		})
+	}))
+	defer gh.Close()
+
+	e := newTestEnv(t, func(c *Config) {
+		c.GitHub = &githubimport.Client{BaseURL: gh.URL, HTTP: gh.Client()}
+		c.GitHubUser = "gigliofr"
+	})
+	token, _ := e.login(t)
+	// Un progetto esistente con lo stesso URL GitHub non va duplicato.
+	p, _ := e.repo.GetProject("devfolio-core")
+	p.GitHubURL = "https://github.com/gigliofr/devfolio-core"
+	_, _ = e.repo.UpdateProject("devfolio-core", p)
+
+	w := e.do(t, http.MethodPost, "/api/v1/admin/import/github", nil, token)
+	expect(t, w, http.StatusOK)
+	var res githubImportResponse
+	decodeBody(t, w, &res)
+	if strings.Join(res.Created, ",") != "mana-wise,quota-zero" || res.Skipped != 3 {
+		t.Fatalf("import = %+v", res)
 	}
-}
-
-// ============ Site Tests ============
-func TestHandleSite(t *testing.T) {
-	os.Setenv("DEVFOLIO_ADMIN_USER", "testadmin")
-	os.Setenv("DEVFOLIO_ADMIN_PASS", "testpass123")
-	os.Setenv("DEVFOLIO_JWT_SECRET", "test-secret-key-for-jwt")
-	os.Setenv("DEVFOLIO_ADMIN_TOKEN", "legacy-token")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_USER")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_PASS")
-	defer os.Unsetenv("DEVFOLIO_JWT_SECRET")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_TOKEN")
-
-	server := newTestServer()
-
-	// Get JWT token for authenticated requests
-	tokenReq := loginRequest{Username: "testadmin", Password: "testpass123"}
-	w, _ := makeRequest(t, server, http.MethodPost, "/api/v1/admin/login", tokenReq, "")
-	var loginResp loginResponse
-	json.NewDecoder(w.Body).Decode(&loginResp)
-	token := loginResp.Token
-
-	tests := []struct {
-		name           string
-		method         string
-		body           interface{}
-		authToken      string
-		expectedStatus int
-	}{
-		{
-			name:            "GET site without auth",
-			method:          http.MethodGet,
-			body:            nil,
-			authToken:       "",
-			expectedStatus:  http.StatusOK,
-		},
-		{
-			name:   "PUT site with valid auth",
-			method: http.MethodPut,
-			body: domain.Site{
-				Name:        "Updated Portfolio",
-				Tagline:     "New tagline",
-				Description: "New description",
-			},
-			authToken:      token,
-			expectedStatus: http.StatusOK,
-		},
-		{
-			name:           "PUT site without auth",
-			method:         http.MethodPut,
-			body:           domain.Site{Name: "Test"},
-			authToken:      "",
-			expectedStatus: http.StatusUnauthorized,
-		},
-		{
-			name:           "PUT site with invalid token",
-			method:         http.MethodPut,
-			body:           domain.Site{Name: "Test"},
-			authToken:      "invalid_token",
-			expectedStatus: http.StatusUnauthorized,
-		},
+	mw, _ := e.repo.GetProject("mana-wise")
+	if mw.Status != "draft" || mw.Source != "github" || mw.LiveURL != "https://manawise.example" || strings.Join(mw.Technologies, ",") != "Go,mtg" {
+		t.Errorf("progetto importato = %+v", mw)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w, _ := makeRequest(t, server, tt.method, "/api/v1/site", tt.body, tt.authToken)
-
-			if w.Code != tt.expectedStatus {
-				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
-			}
-		})
+	decodeBody(t, e.do(t, http.MethodPost, "/api/v1/admin/import/github", nil, token), &res)
+	if len(res.Created) != 0 {
+		t.Errorf("secondo import ha creato %v", res.Created)
 	}
-}
-
-// ============ Skills Tests ============
-func TestHandleSkills(t *testing.T) {
-	os.Setenv("DEVFOLIO_ADMIN_USER", "testadmin")
-	os.Setenv("DEVFOLIO_ADMIN_PASS", "testpass123")
-	os.Setenv("DEVFOLIO_JWT_SECRET", "test-secret-key-for-jwt")
-	os.Setenv("DEVFOLIO_ADMIN_TOKEN", "legacy-token")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_USER")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_PASS")
-	defer os.Unsetenv("DEVFOLIO_JWT_SECRET")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_TOKEN")
-
-	server := newTestServer()
-
-	// Get JWT token
-	tokenReq := loginRequest{Username: "testadmin", Password: "testpass123"}
-	w, _ := makeRequest(t, server, http.MethodPost, "/api/v1/admin/login", tokenReq, "")
-	var loginResp loginResponse
-	json.NewDecoder(w.Body).Decode(&loginResp)
-	token := loginResp.Token
-
-	tests := []struct {
-		name            string
-		method          string
-		body            interface{}
-		authToken       string
-		expectedStatus  int
-		expectedLength  int
-	}{
-		{
-			name:           "GET skills",
-			method:         http.MethodGet,
-			body:           nil,
-			authToken:      "",
-			expectedStatus: http.StatusOK,
-		},
-		{
-			name:   "PUT skills with auth",
-			method: http.MethodPut,
-			body: []string{"Go", "React", "TypeScript", "MongoDB"},
-			authToken:      token,
-			expectedStatus: http.StatusOK,
-			expectedLength: 4,
-		},
-		{
-			name:           "PUT skills without auth",
-			method:         http.MethodPut,
-			body:           []string{"Go"},
-			authToken:      "",
-			expectedStatus: http.StatusUnauthorized,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w, _ := makeRequest(t, server, tt.method, "/api/v1/skills", tt.body, tt.authToken)
-
-			if w.Code != tt.expectedStatus {
-				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
-			}
-
-			if tt.expectedStatus == http.StatusOK && tt.method == http.MethodPut {
-				var skills []string
-				json.NewDecoder(w.Body).Decode(&skills)
-				if len(skills) != tt.expectedLength {
-					t.Errorf("Expected %d skills, got %d", tt.expectedLength, len(skills))
-				}
-			}
-		})
-	}
-}
-
-// ============ Project Tests ============
-func TestHandleProjects(t *testing.T) {
-	os.Setenv("DEVFOLIO_ADMIN_USER", "testadmin")
-	os.Setenv("DEVFOLIO_ADMIN_PASS", "testpass123")
-	os.Setenv("DEVFOLIO_JWT_SECRET", "test-secret-key-for-jwt")
-	os.Setenv("DEVFOLIO_ADMIN_TOKEN", "legacy-token")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_USER")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_PASS")
-	defer os.Unsetenv("DEVFOLIO_JWT_SECRET")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_TOKEN")
-
-	server := newTestServer()
-
-	// Get JWT token
-	tokenReq := loginRequest{Username: "testadmin", Password: "testpass123"}
-	w, _ := makeRequest(t, server, http.MethodPost, "/api/v1/admin/login", tokenReq, "")
-	var loginResp loginResponse
-	json.NewDecoder(w.Body).Decode(&loginResp)
-	token := loginResp.Token
-
-	newProject := domain.Project{
-		Title:            "Test Project",
-		Slug:             "test-project",
-		DescriptionShort: "A test project",
-		DescriptionLong:  "A longer description of the test project",
-		Technologies:     []string{"Go", "React"},
-		Status:           "completed",
-		Featured:         true,
-		Year:             "2024",
-	}
-
-	tests := []struct {
-		name            string
-		method          string
-		path            string
-		body            interface{}
-		authToken       string
-		expectedStatus  int
-		testDescription string
-	}{
-		{
-			name:            "GET projects list",
-			method:          http.MethodGet,
-			path:            "/api/v1/projects",
-			body:            nil,
-			authToken:       "",
-			expectedStatus:  http.StatusOK,
-			testDescription: "Returns 200 and list",
-		},
-		{
-			name:            "GET projects with featured filter",
-			method:          http.MethodGet,
-			path:            "/api/v1/projects?featured=true",
-			body:            nil,
-			authToken:       "",
-			expectedStatus:  http.StatusOK,
-			testDescription: "Returns 200 with featured filter",
-		},
-		{
-			name:            "GET projects with status filter",
-			method:          http.MethodGet,
-			path:            "/api/v1/projects?status=completed",
-			body:            nil,
-			authToken:       "",
-			expectedStatus:  http.StatusOK,
-			testDescription: "Returns 200 with status filter",
-		},
-		{
-			name:            "POST new project with auth",
-			method:          http.MethodPost,
-			path:            "/api/v1/projects",
-			body:            newProject,
-			authToken:       token,
-			expectedStatus:  http.StatusCreated,
-			testDescription: "Creates project with 201",
-		},
-		{
-			name:            "POST project without auth",
-			method:          http.MethodPost,
-			path:            "/api/v1/projects",
-			body:            newProject,
-			authToken:       "",
-			expectedStatus:  http.StatusUnauthorized,
-			testDescription: "Rejects POST without auth",
-		},
-		{
-			name:            "POST invalid project body",
-			method:          http.MethodPost,
-			path:            "/api/v1/projects",
-			body:            "invalid",
-			authToken:       token,
-			expectedStatus:  http.StatusBadRequest,
-			testDescription: "Rejects bad request body",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w, _ := makeRequest(t, server, tt.method, tt.path, tt.body, tt.authToken)
-
-			if w.Code != tt.expectedStatus {
-				t.Errorf("Expected status %d, got %d (%s)", tt.expectedStatus, w.Code, tt.testDescription)
-			}
-		})
-	}
-}
-
-func TestHandleProjectBySlug(t *testing.T) {
-	os.Setenv("DEVFOLIO_ADMIN_USER", "testadmin")
-	os.Setenv("DEVFOLIO_ADMIN_PASS", "testpass123")
-	os.Setenv("DEVFOLIO_JWT_SECRET", "test-secret-key-for-jwt")
-	os.Setenv("DEVFOLIO_ADMIN_TOKEN", "legacy-token")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_USER")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_PASS")
-	defer os.Unsetenv("DEVFOLIO_JWT_SECRET")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_TOKEN")
-
-	server := newTestServer()
-
-	// Get JWT token
-	tokenReq := loginRequest{Username: "testadmin", Password: "testpass123"}
-	w, _ := makeRequest(t, server, http.MethodPost, "/api/v1/admin/login", tokenReq, "")
-	var loginResp loginResponse
-	json.NewDecoder(w.Body).Decode(&loginResp)
-	token := loginResp.Token
-
-	// Create a project first
-	project := domain.Project{
-		Title:            "Test Project",
-		Slug:             "test-project-slug",
-		DescriptionShort: "Test",
-		DescriptionLong:  "Test description",
-		Technologies:     []string{"Go"},
-		Status:           "completed",
-		Featured:         false,
-		Year:             "2024",
-	}
-	w, _ = makeRequest(t, server, http.MethodPost, "/api/v1/projects", project, token)
-
-	tests := []struct {
-		name           string
-		method         string
-		path           string
-		body           interface{}
-		authToken      string
-		expectedStatus int
-	}{
-		{
-			name:            "GET project by slug",
-			method:          http.MethodGet,
-			path:            "/api/v1/projects/test-project-slug",
-			body:            nil,
-			authToken:       "",
-			expectedStatus:  http.StatusOK,
-		},
-		{
-			name:            "GET nonexistent project",
-			method:          http.MethodGet,
-			path:            "/api/v1/projects/nonexistent",
-			body:            nil,
-			authToken:       "",
-			expectedStatus:  http.StatusNotFound,
-		},
-		{
-			name:   "PUT project with auth",
-			method: http.MethodPut,
-			path:   "/api/v1/projects/test-project-slug",
-			body: domain.Project{
-				Title:            "Updated Title",
-				Slug:             "test-project-slug",
-				DescriptionShort: "Updated",
-				DescriptionLong:  "Updated description",
-				Technologies:     []string{"Go", "React"},
-				Status:           "in-progress",
-				Featured:         true,
-				Year:             "2024",
-			},
-			authToken:      token,
-			expectedStatus: http.StatusOK,
-		},
-		{
-			name:           "PUT project without auth",
-			method:         http.MethodPut,
-			path:           "/api/v1/projects/test-project-slug",
-			body:           project,
-			authToken:      "",
-			expectedStatus: http.StatusUnauthorized,
-		},
-		{
-			name:            "DELETE project with auth",
-			method:          http.MethodDelete,
-			path:            "/api/v1/projects/test-project-slug",
-			body:            nil,
-			authToken:       token,
-			expectedStatus:  http.StatusNoContent,
-		},
-		{
-			name:            "DELETE nonexistent project",
-			method:          http.MethodDelete,
-			path:            "/api/v1/projects/nonexistent",
-			body:            nil,
-			authToken:       token,
-			expectedStatus:  http.StatusNotFound,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w, _ := makeRequest(t, server, tt.method, tt.path, tt.body, tt.authToken)
-
-			if w.Code != tt.expectedStatus {
-				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
-			}
-		})
-	}
-}
-
-// Test duplicate slug handling
-func TestProjectDuplicateSlug(t *testing.T) {
-	os.Setenv("DEVFOLIO_ADMIN_USER", "testadmin")
-	os.Setenv("DEVFOLIO_ADMIN_PASS", "testpass123")
-	os.Setenv("DEVFOLIO_JWT_SECRET", "test-secret-key-for-jwt")
-	os.Setenv("DEVFOLIO_ADMIN_TOKEN", "legacy-token")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_USER")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_PASS")
-	defer os.Unsetenv("DEVFOLIO_JWT_SECRET")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_TOKEN")
-
-	server := newTestServer()
-
-	// Get JWT token
-	tokenReq := loginRequest{Username: "testadmin", Password: "testpass123"}
-	w, _ := makeRequest(t, server, http.MethodPost, "/api/v1/admin/login", tokenReq, "")
-	var loginResp loginResponse
-	json.NewDecoder(w.Body).Decode(&loginResp)
-	token := loginResp.Token
-
-	project := domain.Project{
-		Title:            "Test Project",
-		Slug:             "duplicate-slug",
-		DescriptionShort: "Test",
-		DescriptionLong:  "Test description",
-		Technologies:     []string{"Go"},
-		Status:           "completed",
-		Featured:         false,
-		Year:             "2024",
-	}
-
-	// Create first project
-	w, _ = makeRequest(t, server, http.MethodPost, "/api/v1/projects", project, token)
-	if w.Code != http.StatusCreated {
-		t.Fatalf("Failed to create first project: %d", w.Code)
-	}
-
-	// Try to create second project with same slug
-	project2 := project
-	project2.Title = "Different Title"
-
-	w, _ = makeRequest(t, server, http.MethodPost, "/api/v1/projects", project2, token)
-	// Should get an error or the store should auto-generate a unique slug
-	if w.Code == http.StatusInternalServerError || w.Code == http.StatusBadRequest {
-		t.Logf("Correctly rejected duplicate slug: %d", w.Code)
-	}
-}
-
-// ============ Post Tests ============
-func TestHandlePosts(t *testing.T) {
-	os.Setenv("DEVFOLIO_ADMIN_USER", "testadmin")
-	os.Setenv("DEVFOLIO_ADMIN_PASS", "testpass123")
-	os.Setenv("DEVFOLIO_JWT_SECRET", "test-secret-key-for-jwt")
-	os.Setenv("DEVFOLIO_ADMIN_TOKEN", "legacy-token")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_USER")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_PASS")
-	defer os.Unsetenv("DEVFOLIO_JWT_SECRET")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_TOKEN")
-
-	server := newTestServer()
-
-	// Get JWT token
-	tokenReq := loginRequest{Username: "testadmin", Password: "testpass123"}
-	w, _ := makeRequest(t, server, http.MethodPost, "/api/v1/admin/login", tokenReq, "")
-	var loginResp loginResponse
-	json.NewDecoder(w.Body).Decode(&loginResp)
-	token := loginResp.Token
-
-	newPost := domain.Post{
-		Title:       "Test Post",
-		Slug:        "test-post",
-		Excerpt:     "A test post excerpt",
-		Category:    "tutorial",
-		ReadTime:    "5 min",
-		PublishedAt: "2024-01-01",
-		Tags:        []string{"Go", "API"},
-	}
-
-	tests := []struct {
-		name           string
-		method         string
-		body           interface{}
-		authToken      string
-		expectedStatus int
-	}{
-		{
-			name:            "GET posts list",
-			method:          http.MethodGet,
-			body:            nil,
-			authToken:       "",
-			expectedStatus:  http.StatusOK,
-		},
-		{
-			name:            "POST new post with auth",
-			method:          http.MethodPost,
-			body:            newPost,
-			authToken:       token,
-			expectedStatus:  http.StatusCreated,
-		},
-		{
-			name:            "POST post without auth",
-			method:          http.MethodPost,
-			body:            newPost,
-			authToken:       "",
-			expectedStatus:  http.StatusUnauthorized,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w, _ := makeRequest(t, server, tt.method, "/api/v1/posts", tt.body, tt.authToken)
-
-			if w.Code != tt.expectedStatus {
-				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
-			}
-		})
-	}
-}
-
-func TestHandlePostBySlug(t *testing.T) {
-	os.Setenv("DEVFOLIO_ADMIN_USER", "testadmin")
-	os.Setenv("DEVFOLIO_ADMIN_PASS", "testpass123")
-	os.Setenv("DEVFOLIO_JWT_SECRET", "test-secret-key-for-jwt")
-	os.Setenv("DEVFOLIO_ADMIN_TOKEN", "legacy-token")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_USER")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_PASS")
-	defer os.Unsetenv("DEVFOLIO_JWT_SECRET")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_TOKEN")
-
-	server := newTestServer()
-
-	// Get JWT token
-	tokenReq := loginRequest{Username: "testadmin", Password: "testpass123"}
-	w, _ := makeRequest(t, server, http.MethodPost, "/api/v1/admin/login", tokenReq, "")
-	var loginResp loginResponse
-	json.NewDecoder(w.Body).Decode(&loginResp)
-	token := loginResp.Token
-
-	// Create a post first
-	post := domain.Post{
-		Title:       "Test Post",
-		Slug:        "test-post-slug",
-		Excerpt:     "Test",
-		Category:    "tutorial",
-		ReadTime:    "5 min",
-		PublishedAt: "2024-01-01",
-		Tags:        []string{"Go"},
-	}
-	w, _ = makeRequest(t, server, http.MethodPost, "/api/v1/posts", post, token)
-
-	tests := []struct {
-		name           string
-		method         string
-		path           string
-		body           interface{}
-		authToken      string
-		expectedStatus int
-	}{
-		{
-			name:           "GET post by slug",
-			method:         http.MethodGet,
-			path:           "/api/v1/posts/test-post-slug",
-			body:           nil,
-			authToken:      "",
-			expectedStatus: http.StatusOK,
-		},
-		{
-			name:           "GET nonexistent post",
-			method:         http.MethodGet,
-			path:           "/api/v1/posts/nonexistent",
-			body:           nil,
-			authToken:      "",
-			expectedStatus: http.StatusNotFound,
-		},
-		{
-			name:   "PUT post with auth",
-			method: http.MethodPut,
-			path:   "/api/v1/posts/test-post-slug",
-			body: domain.Post{
-				Title:       "Updated Title",
-				Slug:        "test-post-slug",
-				Excerpt:     "Updated excerpt",
-				Category:    "guide",
-				ReadTime:    "10 min",
-				PublishedAt: "2024-01-01",
-				Tags:        []string{"Go", "REST"},
-			},
-			authToken:      token,
-			expectedStatus: http.StatusOK,
-		},
-		{
-			name:           "PUT post without auth",
-			method:         http.MethodPut,
-			path:           "/api/v1/posts/test-post-slug",
-			body:           post,
-			authToken:      "",
-			expectedStatus: http.StatusUnauthorized,
-		},
-		{
-			name:           "DELETE post with auth",
-			method:         http.MethodDelete,
-			path:           "/api/v1/posts/test-post-slug",
-			body:           nil,
-			authToken:      token,
-			expectedStatus: http.StatusNoContent,
-		},
-		{
-			name:           "DELETE nonexistent post",
-			method:         http.MethodDelete,
-			path:           "/api/v1/posts/nonexistent",
-			body:           nil,
-			authToken:      token,
-			expectedStatus: http.StatusNotFound,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w, _ := makeRequest(t, server, tt.method, tt.path, tt.body, tt.authToken)
-
-			if w.Code != tt.expectedStatus {
-				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
-			}
-		})
-	}
-}
-
-// ============ Stats Tests ============
-func TestHandleStats(t *testing.T) {
-	server := newTestServer()
-
-	w, _ := makeRequest(t, server, http.MethodGet, "/api/v1/stats", nil, "")
-
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected status 200, got %d", w.Code)
-	}
-
-	var stats []domain.Stat
-	if err := json.NewDecoder(w.Body).Decode(&stats); err != nil {
-		t.Fatalf("Failed to decode response: %v", err)
-	}
-
-	if len(stats) == 0 {
-		t.Logf("Stats list is empty (expected for fresh store)")
-	}
-}
-
-// ============ Admin Me Tests ============
-func TestAdminMe(t *testing.T) {
-	os.Setenv("DEVFOLIO_ADMIN_USER", "testadmin")
-	os.Setenv("DEVFOLIO_ADMIN_PASS", "testpass123")
-	os.Setenv("DEVFOLIO_JWT_SECRET", "test-secret-key-for-jwt")
-	os.Setenv("DEVFOLIO_ADMIN_TOKEN", "legacy-token")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_USER")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_PASS")
-	defer os.Unsetenv("DEVFOLIO_JWT_SECRET")
-	defer os.Unsetenv("DEVFOLIO_ADMIN_TOKEN")
-
-	server := newTestServer()
-
-	// Get JWT token
-	tokenReq := loginRequest{Username: "testadmin", Password: "testpass123"}
-	w, _ := makeRequest(t, server, http.MethodPost, "/api/v1/admin/login", tokenReq, "")
-	var loginResp loginResponse
-	json.NewDecoder(w.Body).Decode(&loginResp)
-	token := loginResp.Token
-
-	tests := []struct {
-		name           string
-		authToken      string
-		expectedStatus int
-	}{
-		{
-			name:            "GET admin identity with valid token",
-			authToken:       token,
-			expectedStatus:  http.StatusOK,
-		},
-		{
-			name:            "GET admin identity without token",
-			authToken:       "",
-			expectedStatus:  http.StatusUnauthorized,
-		},
-		{
-			name:            "GET admin identity with invalid token",
-			authToken:       "invalid_token_string",
-			expectedStatus:  http.StatusUnauthorized,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w, _ := makeRequest(t, server, http.MethodGet, "/api/v1/admin/me", nil, tt.authToken)
-
-			if w.Code != tt.expectedStatus {
-				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
-			}
-		})
-	}
-}
-
-// ============ CORS Tests ============
-func TestCORS(t *testing.T) {
-	server := newTestServer()
-
-	tests := []struct {
-		name        string
-		origin      string
-		expectCORS  bool
-	}{
-		{
-			name:       "Request with origin header",
-			origin:     "http://localhost:3000",
-			expectCORS: true,
-		},
-		{
-			name:       "Request without origin header",
-			origin:     "",
-			expectCORS: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/site", nil)
-			if tt.origin != "" {
-				req.Header.Set("Origin", tt.origin)
-			}
-
-			w := httptest.NewRecorder()
-			server.ServeHTTP(w, req)
-
-			corsOrigin := w.Header().Get("Access-Control-Allow-Origin")
-			if tt.expectCORS && corsOrigin == "" {
-				t.Error("Expected CORS header in response")
-			}
-
-			if corsOrigin != "" {
-				t.Logf("CORS origin: %s", corsOrigin)
-			}
-		})
-	}
-}
-
-// ============ Method Not Allowed Tests ============
-func TestMethodNotAllowed(t *testing.T) {
-	server := newTestServer()
-
-	tests := []struct {
-		name           string
-		method         string
-		path           string
-		expectedStatus int
-	}{
-		{
-			name:            "DELETE on /api/v1/site",
-			method:          http.MethodDelete,
-			path:            "/api/v1/site",
-			expectedStatus:  http.StatusMethodNotAllowed,
-		},
-		{
-			name:            "POST on /api/v1/stats",
-			method:          http.MethodPost,
-			path:            "/api/v1/stats",
-			expectedStatus:  http.StatusMethodNotAllowed,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w, _ := makeRequest(t, server, tt.method, tt.path, nil, "")
-
-			if w.Code != tt.expectedStatus {
-				t.Errorf("Expected status %d, got %d", tt.expectedStatus, w.Code)
-			}
-
-			// Check Allow header is set
-			allowed := w.Header().Get("Allow")
-			if allowed == "" {
-				t.Error("Expected Allow header in response")
-			}
-		})
-	}
+	expect(t, e.do(t, http.MethodPost, "/api/v1/admin/import/github", githubImportRequest{Username: "ghost"}, token), http.StatusNotFound)
+	expect(t, e.do(t, http.MethodPost, "/api/v1/admin/import/github", githubImportRequest{Username: "../etc"}, token), http.StatusBadRequest)
 }

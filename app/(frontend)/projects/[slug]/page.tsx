@@ -1,109 +1,72 @@
+/* eslint-disable @next/next/no-img-element -- immagini da upload o domini scelti dal proprietario del sito */
 import { notFound } from 'next/navigation';
 import type { Metadata } from 'next';
-import Image from 'next/image';
-import { getProjectBySlug } from '@/lib/backend';
-import { projects } from '@/lib/content';
-import { site } from '@/lib/site';
+import { getLocale, getProjectBySlug, getSite } from '@/lib/api';
+import { dictionary } from '@/lib/i18n';
+import { isVisible } from '@/lib/site';
 
-type ProjectDetailsPageProps = {
-  params: {
-    slug: string;
-  };
-};
+type Props = { params: { slug: string } };
 
-export async function generateStaticParams() {
-  return projects.map((project) => ({ slug: project.slug }));
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const project = await getProjectBySlug(params.slug);
+  if (!project) return {};
+  return { title: project.title, description: project.descriptionShort, openGraph: { images: project.image ? [project.image] : undefined } };
 }
 
-export async function generateMetadata({ params }: ProjectDetailsPageProps): Promise<Metadata> {
-  const project = await getProjectBySlug(params.slug);
-  if (!project) {
-    return { title: 'Projects' };
-  }
-
-  return {
-    title: project.title,
-    description: project.descriptionShort,
-    openGraph: {
-      title: `${project.title} | ${site.name}`,
-      description: project.descriptionShort
-    }
-  };
-}
-
-export default async function ProjectDetailsPage({ params }: ProjectDetailsPageProps) {
-  const project = await getProjectBySlug(params.slug);
-
-  if (!project) {
-    notFound();
-  }
+export default async function ProjectPage({ params }: Props) {
+  const [site, locale, project] = await Promise.all([getSite(), getLocale(), getProjectBySlug(params.slug)]);
+  if (!project || !isVisible(site, 'projects')) notFound();
+  const t = dictionary(locale).projects;
 
   return (
-    <section className="container-shell py-16 md:py-24">
-      <div className="grid gap-10 lg:grid-cols-[minmax(0,1.15fr)_minmax(280px,0.85fr)]">
+    <section className="container-shell py-16 md:py-20">
+      <div className="grid gap-10 lg:grid-cols-[minmax(0,1.2fr)_minmax(260px,0.8fr)]">
         <article className="max-w-3xl space-y-6">
-          <p className="text-sm font-semibold uppercase tracking-[0.28em] text-[var(--accent)]">{project.year}</p>
-          <h1 className="text-4xl font-semibold tracking-tight md:text-6xl">{project.title}</h1>
-          <p className="text-lg leading-8 text-[var(--text-secondary)]">{project.descriptionLong}</p>
+          <p className="eyebrow">{project.year}</p>
+          <h1 className="text-4xl font-semibold tracking-tight text-balance md:text-5xl">{project.title}</h1>
+          <p className="whitespace-pre-line text-lg leading-8 text-[var(--muted)]">{project.descriptionLong || project.descriptionShort}</p>
 
-          <div className="overflow-hidden rounded-[2rem] border border-[var(--border)] bg-[var(--surface)]">
-            <Image src={project.image} alt={project.title} width={1200} height={600} className="h-80 w-full object-cover" />
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {project.technologies.map((technology) => (
-              <span key={technology} className="rounded-full bg-[var(--accent-soft)] px-3 py-1 text-xs font-semibold text-[var(--accent-strong)]">
-                {technology}
-              </span>
-            ))}
-          </div>
+          {project.image && (
+            <div className="card overflow-hidden">
+              <img src={project.image} alt="" className="max-h-[28rem] w-full object-cover" />
+            </div>
+          )}
 
           {(project.liveUrl || project.githubUrl) && (
-            <div className="flex flex-wrap gap-3 pt-2">
+            <div className="flex flex-wrap gap-3">
               {project.liveUrl && (
-                <a href={project.liveUrl} target="_blank" rel="noreferrer" className="rounded-full bg-[var(--accent)] px-5 py-3 text-sm font-semibold text-white transition hover:-translate-y-0.5 hover:bg-[var(--accent-strong)]">
-                  Live demo
+                <a href={project.liveUrl} target="_blank" rel="noopener noreferrer" className="btn-primary">
+                  {t.live}
                 </a>
               )}
               {project.githubUrl && (
-                <a href={project.githubUrl} target="_blank" rel="noreferrer" className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-3 text-sm font-semibold text-[var(--text-primary)] transition hover:-translate-y-0.5 hover:shadow-glow">
-                  Source code
+                <a href={project.githubUrl} target="_blank" rel="noopener noreferrer" className="btn-secondary">
+                  {t.source}
                 </a>
               )}
             </div>
           )}
         </article>
 
-        <aside className="space-y-4 lg:sticky lg:top-24 lg:self-start">
-          <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
-            <p className="text-xs font-semibold uppercase tracking-[0.24em] text-[var(--text-secondary)]">Project snapshot</p>
-            <dl className="mt-4 space-y-3 text-sm">
+        <aside className="lg:sticky lg:top-24 lg:self-start">
+          <div className="card p-6">
+            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">{t.snapshot}</p>
+            <dl className="mt-4 space-y-4 text-sm">
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-[var(--text-secondary)]">Status</dt>
-                <dd className="font-medium capitalize">{project.status}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-4">
-                <dt className="text-[var(--text-secondary)]">Year</dt>
+                <dt className="text-[var(--muted)]">{t.year}</dt>
                 <dd className="font-medium">{project.year}</dd>
               </div>
               <div>
-                <dt className="text-[var(--text-secondary)]">Stack</dt>
+                <dt className="text-[var(--muted)]">{t.stack}</dt>
                 <dd className="mt-2 flex flex-wrap gap-2">
-                  {project.technologies.map((technology) => (
-                    <span key={technology} className="rounded-full border border-[var(--border)] px-3 py-1 text-xs text-[var(--text-secondary)]">
-                      {technology}
+                  {project.technologies.map((tech) => (
+                    <span key={tech} className="chip">
+                      {tech}
                     </span>
                   ))}
                 </dd>
               </div>
             </dl>
-          </div>
-
-          <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6">
-            <p className="text-xs font-semibold uppercase tracking-[0.24em] text-[var(--text-secondary)]">Why it matters</p>
-            <p className="mt-3 text-sm leading-7 text-[var(--text-secondary)]">
-              A portfolio project page should show the implementation and the decision-making behind it, so the archive doubles as proof of process and technical depth.
-            </p>
           </div>
         </aside>
       </div>

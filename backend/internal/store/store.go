@@ -46,6 +46,13 @@ func (s *Store) Stats() []domain.Stat {
 	return append([]domain.Stat(nil), s.data.Stats...)
 }
 
+func (s *Store) UpdateStats(stats []domain.Stat) []domain.Stat {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Stats = append([]domain.Stat{}, stats...)
+	return append([]domain.Stat(nil), s.data.Stats...)
+}
+
 func (s *Store) Skills() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

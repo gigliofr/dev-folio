@@ -1,26 +1,26 @@
 import type { Metadata } from 'next';
-import { getPosts } from '@/lib/backend';
+import { notFound } from 'next/navigation';
+import { getLocale, getPosts, getSite } from '@/lib/api';
+import { dictionary } from '@/lib/i18n';
+import { isVisible } from '@/lib/site';
 import { SectionHeading } from '@/components/ui/section-heading';
-import { site } from '@/lib/site';
 import { BlogBrowser } from './blog-browser';
 
-export const metadata: Metadata = {
-  title: 'Blog',
-  description: 'Articles that will later be powered by MDX and the CMS.',
-  openGraph: {
-    title: `Blog | ${site.name}`,
-    description: 'Articles that will later be powered by MDX and the CMS.'
-  }
-};
+export async function generateMetadata(): Promise<Metadata> {
+  const t = dictionary(await getLocale());
+  return { title: t.blog.title, description: t.blog.description };
+}
 
 export default async function BlogPage() {
-  const posts = await getPosts();
+  const [site, locale, posts] = await Promise.all([getSite(), getLocale(), getPosts()]);
+  if (!isVisible(site, 'blog')) notFound();
+  const t = dictionary(locale);
 
   return (
-    <section className="container-shell py-16 md:py-24">
-      <SectionHeading eyebrow="Blog" title="Articles that will later be powered by MDX and the CMS." description="The editorial layer is seeded locally for now. In the next phase it will be replaced by typed content collections and richer article templates." />
+    <section className="container-shell py-16 md:py-20">
+      <SectionHeading as="h1" eyebrow={t.blog.eyebrow} title={t.blog.title} description={t.blog.description} />
       <div className="mt-10">
-        <BlogBrowser posts={posts} />
+        <BlogBrowser posts={posts} t={t.blog} searchLabel={t.projects.search} />
       </div>
     </section>
   );

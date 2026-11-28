@@ -1,130 +1,122 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"html"
+	"log/slog"
 	"net/mail"
-	"net/smtp"
-	"os"
-	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"devfolio/backend/internal/domain"
 	"devfolio/backend/internal/store"
+
+	"github.com/gigliofr/gokit/mailx"
+	"github.com/gigliofr/gokit/mw"
+	"github.com/gigliofr/gokit/notifyx"
 )
 
 var (
 	ErrContactInvalid   = errors.New("contact submission is invalid")
 	ErrContactRateLimit = errors.New("contact submission rate limited")
 	ErrContactStore     = errors.New("contact submission could not be saved")
-	ErrContactNotify    = errors.New("contact notification could not be delivered")
+)
+
+// Limiti dei campi del form contatti.
+const (
+	maxContactName    = 120
+	maxContactMessage = 5000
 )
 
 type ContactRequest struct {
 	Name    string `json:"name"`
 	Email   string `json:"email"`
 	Message string `json:"message"`
+	// Website è un campo trappola invisibile: se compilato è un bot.
+	Website string `json:"website,omitempty"`
 }
 
-type ContactNotifier interface {
-	Notify(domain.ContactSubmission) error
-}
-
-type noopContactNotifier struct{}
-
-func (noopContactNotifier) Notify(domain.ContactSubmission) error { return nil }
-
-type SMTPContactNotifier struct {
-	host     string
-	port     int
-	username string
-	password string
-	from     string
-	to       string
-}
-
-func NewSMTPContactNotifierFromEnv() ContactNotifier {
-	host := strings.TrimSpace(os.Getenv("DEVFOLIO_SMTP_HOST"))
-	to := strings.TrimSpace(os.Getenv("DEVFOLIO_CONTACT_TO"))
-	from := strings.TrimSpace(os.Getenv("DEVFOLIO_SMTP_FROM"))
-	if host == "" || to == "" || from == "" {
-		return noopContactNotifier{}
-	}
-	port, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("DEVFOLIO_SMTP_PORT")))
-	if port == 0 {
-		port = 587
-	}
-	return SMTPContactNotifier{
-		host:     host,
-		port:     port,
-		username: strings.TrimSpace(os.Getenv("DEVFOLIO_SMTP_USER")),
-		password: strings.TrimSpace(os.Getenv("DEVFOLIO_SMTP_PASS")),
-		from:     from,
-		to:       to,
-	}
-}
-
-func (n SMTPContactNotifier) Notify(submission domain.ContactSubmission) error {
-	addr := fmt.Sprintf("%s:%d", n.host, n.port)
-	var message strings.Builder
-	message.WriteString(fmt.Sprintf("To: %s\r\n", n.to))
-	message.WriteString(fmt.Sprintf("From: %s\r\n", n.from))
-	message.WriteString(fmt.Sprintf("Subject: DevFolio contact from %s\r\n", submission.Name))
-	message.WriteString("MIME-Version: 1.0\r\n")
-	message.WriteString("Content-Type: text/plain; charset=UTF-8\r\n\r\n")
-	message.WriteString(fmt.Sprintf("Name: %s\nEmail: %s\nTime: %s\n\n%s\n", submission.Name, submission.Email, submission.CreatedAt.Format(time.RFC3339), submission.Message))
-
-	var auth smtp.Auth
-	if n.username != "" && n.password != "" {
-		auth = smtp.PlainAuth("", n.username, n.password, n.host)
-	}
-	return smtp.SendMail(addr, auth, n.from, []string{n.to}, []byte(message.String()))
-}
-
+// ContactService salva i messaggi e avvisa il proprietario del sito.
+// La notifica è asincrona: un provider email lento o giù non fa fallire
+// l'invio del form, ma genera un avviso operativo.
 type ContactService struct {
 	repo     store.Repository
-	limiter  *RateLimiter
-	notifier ContactNotifier
+	perEmail *mw.Limiter
+	mailer   mailx.Sender
+	notifier notifyx.Notifier
+	to       string
+	ops      *notifyx.Ops
+	log      *slog.Logger
+	sync     bool
+	siteName func() string
 }
 
-func NewContactService(repo store.Repository, limiter *RateLimiter, notifier ContactNotifier) *ContactService {
-	if limiter == nil {
-		limiter = NewRateLimiter(1*time.Hour, 5)
+func NewContactService(repo store.Repository, cfg Config) *ContactService {
+	return &ContactService{
+		repo:     repo,
+		perEmail: mw.NewLimiter(mw.RateLimitOptions{Requests: 5, Window: time.Hour}),
+		mailer:   cfg.Mailer,
+		notifier: cfg.Notifier,
+		to:       cfg.ContactTo,
+		ops:      cfg.Ops,
+		log:      cfg.Logger,
+		sync:     cfg.SyncNotify,
+		siteName: func() string { return repo.Site().Name },
 	}
-	if notifier == nil {
-		notifier = noopContactNotifier{}
-	}
-	return &ContactService{repo: repo, limiter: limiter, notifier: notifier}
 }
 
-func (s *ContactService) Submit(name, email, message string) (domain.ContactSubmission, error) {
-	name = strings.TrimSpace(name)
-	email = strings.TrimSpace(email)
-	message = strings.TrimSpace(message)
-	if name == "" || email == "" || message == "" {
+func (s *ContactService) Submit(req ContactRequest) (domain.ContactSubmission, error) {
+	name := strings.TrimSpace(req.Name)
+	email := strings.TrimSpace(req.Email)
+	message := strings.TrimSpace(req.Message)
+	if name == "" || email == "" || message == "" ||
+		utf8.RuneCountInString(name) > maxContactName || utf8.RuneCountInString(message) > maxContactMessage ||
+		strings.ContainsAny(name, "\r\n") {
 		return domain.ContactSubmission{}, ErrContactInvalid
 	}
-	if _, err := mail.ParseAddress(email); err != nil {
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Address != email {
 		return domain.ContactSubmission{}, ErrContactInvalid
 	}
-	if !s.limiter.Allow(strings.ToLower(email)) {
+	if ok, _ := s.perEmail.Allow(strings.ToLower(email)); !ok {
 		return domain.ContactSubmission{}, ErrContactRateLimit
 	}
 
-	submission := domain.ContactSubmission{
-		Name:      name,
-		Email:     email,
-		Message:   message,
-		CreatedAt: time.Now(),
-	}
+	submission := domain.ContactSubmission{Name: name, Email: email, Message: message, CreatedAt: time.Now().UTC()}
 	if err := s.repo.SaveContactSubmission(submission); err != nil {
 		return domain.ContactSubmission{}, fmt.Errorf("%w: %v", ErrContactStore, err)
 	}
-	if err := s.notifier.Notify(submission); err != nil {
-		return submission, fmt.Errorf("%w: %v", ErrContactNotify, err)
+	if s.sync {
+		s.notify(submission)
+	} else {
+		go s.notify(submission)
 	}
 	return submission, nil
+}
+
+func (s *ContactService) notify(c domain.ContactSubmission) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	site := s.siteName()
+
+	text := fmt.Sprintf("✉️ Nuovo messaggio da %s\n%s <%s>\n\n%s", site, c.Name, c.Email, c.Message)
+	if err := s.notifier.Notify(ctx, text); err != nil {
+		s.log.Error("notifica contatto non inviata", "canale", "telegram", "err", err)
+		s.ops.Error("contact-telegram", "notifica Telegram del form contatti non inviata", err)
+	}
+	if s.to == "" {
+		return
+	}
+	body := fmt.Sprintf("<p><strong>%s</strong> &lt;%s&gt; ha scritto dal sito %s:</p><p>%s</p>",
+		html.EscapeString(c.Name), html.EscapeString(c.Email), html.EscapeString(site),
+		strings.ReplaceAll(html.EscapeString(c.Message), "\n", "<br>"))
+	if err := s.mailer.Send(s.to, "Nuovo messaggio da "+c.Name, "", body); err != nil {
+		s.log.Error("notifica contatto non inviata", "canale", "email", "err", err)
+		s.ops.Error("contact-email", "email del form contatti non inviata", err)
+	}
 }
 
 func (s *ContactService) List() []domain.ContactSubmission {

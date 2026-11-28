@@ -18,7 +18,8 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      // PW_CHANNEL=chrome usa il Chrome di sistema invece del Chromium scaricato da Playwright.
+      use: { ...devices['Desktop Chrome'], locale: 'en-US', ...(process.env.PW_CHANNEL ? { channel: process.env.PW_CHANNEL } : {}) },
     },
   ],
 });

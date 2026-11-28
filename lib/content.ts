@@ -1,3 +1,8 @@
+// Tipi dei contenuti (rispecchiano backend/internal/domain) e contenuti di riserva,
+// usati quando l'API non è raggiungibile (build, anteprime, sviluppo senza backend).
+
+export type ProjectText = { title?: string; descriptionShort?: string; descriptionLong?: string };
+
 export type Project = {
   title: string;
   slug: string;
@@ -10,7 +15,17 @@ export type Project = {
   image: string;
   liveUrl?: string;
   githubUrl?: string;
+  source?: string;
+  translations?: Record<string, ProjectText>;
 };
+
+export type PostSection = {
+  heading: string;
+  paragraphs: string[];
+  bullets?: string[];
+};
+
+export type PostText = { title?: string; excerpt?: string; category?: string; readTime?: string; sections?: PostSection[] };
 
 export type Post = {
   title: string;
@@ -21,13 +36,10 @@ export type Post = {
   publishedAt: string;
   tags: string[];
   sections?: PostSection[];
+  translations?: Record<string, PostText>;
 };
 
-export type PostSection = {
-  heading: string;
-  paragraphs: string[];
-  bullets?: string[];
-};
+export type Stat = { label: string; value: string };
 
 export const projects: Project[] = [
   {
@@ -143,11 +155,11 @@ export const posts: Post[] = [
   }
 ];
 
-export const stats = [
-  { label: 'Reusable modules', value: '12+' },
-  { label: 'Target Lighthouse', value: '90+' },
-  { label: 'Brand-ready layers', value: '3' },
-  { label: 'Content types', value: '4' }
+export const stats: Stat[] = [
+  { label: 'Moduli riusabili', value: '12+' },
+  { label: 'Obiettivo Lighthouse', value: '90+' },
+  { label: 'Livelli di brand', value: '3' },
+  { label: 'Tipi di contenuto', value: '4' }
 ];
 
 export const skills = [

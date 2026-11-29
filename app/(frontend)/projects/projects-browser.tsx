@@ -2,99 +2,78 @@
 
 import { useMemo, useState } from 'react';
 import type { Project } from '@/lib/content';
+import { format } from '@/lib/i18n';
+import type { Dictionary } from '@/lib/i18n';
 import { ProjectCard } from '@/components/ui/project-card';
 
-type ProjectsBrowserProps = {
-  projects: Project[];
-};
+type Props = { projects: Project[]; t: Dictionary['projects'] };
 
-const statusOptions = ['all', 'featured', 'published', 'draft', 'archived'] as const;
-
-export function ProjectsBrowser({ projects }: ProjectsBrowserProps) {
+export function ProjectsBrowser({ projects, t }: Props) {
   const [query, setQuery] = useState('');
-  const [status, setStatus] = useState<(typeof statusOptions)[number]>('all');
+  const [tech, setTech] = useState('all');
+  const [featuredOnly, setFeaturedOnly] = useState(false);
 
-  const filteredProjects = useMemo(() => {
-    const normalizedQuery = query.trim().toLowerCase();
+  const technologies = useMemo(() => {
+    const count = new Map<string, number>();
+    projects.forEach((p) => p.technologies.forEach((x) => count.set(x, (count.get(x) ?? 0) + 1)));
+    return Array.from(count.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([name]) => name);
+  }, [projects]);
 
-    return projects.filter((project) => {
-      const matchesQuery =
-        normalizedQuery.length === 0 ||
-        [project.title, project.descriptionShort, project.descriptionLong, project.year, project.slug, ...project.technologies]
-          .join(' ')
-          .toLowerCase()
-          .includes(normalizedQuery);
-
-      const matchesStatus =
-        status === 'all' ||
-        (status === 'featured' && project.featured) ||
-        project.status === status;
-
-      return matchesQuery && matchesStatus;
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return projects.filter((p) => {
+      const matchesQuery = !q || [p.title, p.descriptionShort, p.descriptionLong, p.year, p.slug, ...p.technologies].join(' ').toLowerCase().includes(q);
+      const matchesTech = tech === 'all' || p.technologies.includes(tech);
+      return matchesQuery && matchesTech && (!featuredOnly || p.featured);
     });
-  }, [projects, query, status]);
+  }, [projects, query, tech, featuredOnly]);
+
+  const pill = (active: boolean) =>
+    `rounded-full border px-3.5 py-1.5 text-sm font-medium transition ${
+      active ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]' : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]'
+    }`;
 
   return (
     <div className="space-y-6">
-      <div className="grid gap-4 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-5 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
+      <div className="card grid gap-4 p-5">
         <label className="block">
-          <span className="text-xs font-semibold uppercase tracking-[0.2em] text-[var(--text-secondary)]">Search</span>
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search projects, technologies, or years"
-            className="mt-2 w-full rounded-2xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 text-sm text-[var(--text-primary)] outline-none transition focus:border-[var(--accent)]"
-          />
+          <span className="label">{t.search}</span>
+          <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t.searchPlaceholder} className="field" />
         </label>
-
-        <div className="flex flex-wrap gap-2 md:justify-end">
-          {statusOptions.map((option) => (
-            <button
-              key={option}
-              type="button"
-              onClick={() => setStatus(option)}
-              className={`rounded-full border px-4 py-2 text-sm font-medium transition ${
-                status === option
-                  ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
-                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {option === 'all' ? 'All' : option === 'featured' ? 'Featured' : option.charAt(0).toUpperCase() + option.slice(1)}
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={pill(tech === 'all' && !featuredOnly)} onClick={() => { setTech('all'); setFeaturedOnly(false); }}>
+            {t.all}
+          </button>
+          <button type="button" className={pill(featuredOnly)} aria-pressed={featuredOnly} onClick={() => setFeaturedOnly((v) => !v)}>
+            {t.featured}
+          </button>
+          {technologies.map((name) => (
+            <button key={name} type="button" className={pill(tech === name)} aria-pressed={tech === name} onClick={() => setTech(tech === name ? 'all' : name)}>
+              {name}
             </button>
           ))}
         </div>
       </div>
 
-      <div className="flex items-center justify-between text-sm text-[var(--text-secondary)]">
-        <span>
-          Showing <strong className="text-[var(--text-primary)]">{filteredProjects.length}</strong> of {projects.length} projects
-        </span>
-        {(query || status !== 'all') && (
-          <button
-            type="button"
-            onClick={() => {
-              setQuery('');
-              setStatus('all');
-            }}
-            className="font-medium text-[var(--accent)] transition hover:text-[var(--accent-strong)]"
-          >
-            Clear filters
+      <div className="flex items-center justify-between text-sm text-[var(--muted)]" aria-live="polite">
+        <span>{format(t.showing, { n: filtered.length, total: projects.length })}</span>
+        {(query || tech !== 'all' || featuredOnly) && (
+          <button type="button" onClick={() => { setQuery(''); setTech('all'); setFeaturedOnly(false); }} className="font-medium text-[var(--link)] hover:underline">
+            {t.clear}
           </button>
         )}
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        {filteredProjects.map((project) => (
-          <ProjectCard key={project.slug} project={project} compact />
+      <div className="grid gap-6 md:grid-cols-2">
+        {filtered.map((project) => (
+          <ProjectCard key={project.slug} project={project} labels={t} />
         ))}
       </div>
 
-      {filteredProjects.length === 0 && (
-        <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-8 text-sm text-[var(--text-secondary)]">
-          No projects match the current filters.
-        </div>
-      )}
+      {filtered.length === 0 && <div className="card p-8 text-sm text-[var(--muted)]">{t.empty}</div>}
     </div>
   );
 }

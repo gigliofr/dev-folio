@@ -6,6 +6,7 @@ type Repository interface {
 	Site() domain.Site
 	UpdateSite(site domain.Site) domain.Site
 	Stats() []domain.Stat
+	UpdateStats(stats []domain.Stat) []domain.Stat
 	Skills() []string
 	UpdateSkills(skills []string) []string
 	ListProjects(featuredOnly bool, statusFilter string) []domain.Project

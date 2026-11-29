@@ -1,41 +1,44 @@
-import Image from 'next/image';
+/* eslint-disable @next/next/no-img-element -- immagini da upload o domini scelti dal proprietario del sito */
 import Link from 'next/link';
 import type { Project } from '@/lib/content';
 
 type ProjectCardProps = {
   project: Project;
-  compact?: boolean;
+  labels: { details: string; live: string };
 };
 
-export function ProjectCard({ project, compact = false }: ProjectCardProps) {
+export function ProjectCard({ project, labels }: ProjectCardProps) {
   return (
-    <article className="overflow-hidden rounded-3xl border border-[var(--border)] bg-[var(--surface)] shadow-[0_20px_80px_rgba(15,23,42,0.08)] transition hover:-translate-y-1 hover:shadow-glow">
-      <div className="relative aspect-[16/10]">
-        <Image src={project.image} alt={project.title} fill className="object-cover" sizes="(max-width: 768px) 100vw, 50vw" />
+    <article className="card card-hover flex flex-col overflow-hidden">
+      <div className="relative aspect-[16/10] bg-[var(--surface-muted)]">
+        {project.image ? (
+          <img src={project.image} alt="" loading="lazy" className="h-full w-full object-cover" />
+        ) : (
+          <div aria-hidden="true" className="grid h-full place-items-center bg-[var(--accent-soft)] text-5xl font-semibold text-[var(--accent-text)]">
+            {project.title.charAt(0)}
+          </div>
+        )}
       </div>
-      <div className={`space-y-4 p-6 ${compact ? 'p-5' : ''}`}>
-        <div className="flex items-center justify-between gap-3 text-xs font-semibold uppercase tracking-[0.22em] text-[var(--text-secondary)]">
-          <span>{project.year}</span>
-          <span>{project.status}</span>
-        </div>
+      <div className="flex flex-1 flex-col gap-4 p-6">
+        <p className="text-xs font-medium uppercase tracking-[0.16em] text-[var(--muted)]">{project.year}</p>
         <div className="space-y-2">
           <h3 className="text-xl font-semibold tracking-tight">{project.title}</h3>
-          <p className="text-sm leading-6 text-[var(--text-secondary)]">{project.descriptionShort}</p>
+          <p className="text-sm leading-6 text-[var(--muted)]">{project.descriptionShort}</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {project.technologies.map((technology) => (
-            <span key={technology} className="rounded-full bg-[var(--accent-soft)] px-3 py-1 text-xs font-semibold text-[var(--accent-strong)]">
-              {technology}
+          {project.technologies.slice(0, 6).map((tech) => (
+            <span key={tech} className="chip">
+              {tech}
             </span>
           ))}
         </div>
-        <div className="flex items-center gap-3 pt-2 text-sm font-medium">
-          <Link href={`/projects/${project.slug}`} className="text-[var(--accent)] transition hover:text-[var(--accent-strong)]">
-            View details
+        <div className="mt-auto flex items-center gap-4 pt-2 text-sm font-medium">
+          <Link href={`/projects/${project.slug}`} className="text-[var(--link)] hover:underline">
+            {labels.details} <span className="sr-only">: {project.title}</span>
           </Link>
           {project.liveUrl ? (
-            <a href={project.liveUrl} className="text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]">
-              Live demo
+            <a href={project.liveUrl} target="_blank" rel="noopener noreferrer" className="text-[var(--muted)] hover:text-[var(--text)]">
+              {labels.live}
             </a>
           ) : null}
         </div>

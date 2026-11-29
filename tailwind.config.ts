@@ -1,16 +1,25 @@
 import type { Config } from 'tailwindcss';
 
+// I valori reali stanno nelle variabili CSS (app/globals.css), pilotate dal tema white-label.
 const config: Config = {
-  darkMode: ['class'],
+  darkMode: ['class', '[data-theme="dark"]'],
   content: ['./app/**/*.{ts,tsx}', './components/**/*.{ts,tsx}', './lib/**/*.{ts,tsx}'],
   theme: {
     extend: {
-      boxShadow: {
-        glow: '0 18px 60px rgba(26, 86, 219, 0.16)'
+      fontFamily: {
+        sans: ['var(--font-sans)'],
+        display: ['var(--font-display)'],
+        mono: ['var(--font-mono)']
       },
-      backgroundImage: {
-        'hero-grid':
-          'linear-gradient(to right, rgba(148, 163, 184, 0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(148, 163, 184, 0.08) 1px, transparent 1px)'
+      borderRadius: {
+        card: 'var(--radius-card)',
+        control: 'var(--radius-control)'
+      },
+      boxShadow: {
+        glow: 'var(--shadow-md)'
+      },
+      transitionTimingFunction: {
+        ios: 'cubic-bezier(0.25, 0.1, 0.25, 1)'
       }
     }
   },

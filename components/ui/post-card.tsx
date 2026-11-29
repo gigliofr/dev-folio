@@ -1,30 +1,26 @@
 import Link from 'next/link';
 import type { Post } from '@/lib/content';
 
-type PostCardProps = {
-  post: Post;
-};
-
-export function PostCard({ post }: PostCardProps) {
+export function PostCard({ post, readLabel }: { post: Post; readLabel: string }) {
   return (
-    <article className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6 transition hover:-translate-y-1 hover:shadow-glow">
-      <div className="flex items-center justify-between gap-3 text-xs font-semibold uppercase tracking-[0.22em] text-[var(--text-secondary)]">
+    <article className="card card-hover flex flex-col p-6">
+      <div className="flex items-center justify-between gap-3 text-xs font-medium uppercase tracking-[0.16em] text-[var(--muted)]">
         <span>{post.category}</span>
         <span>{post.readTime}</span>
       </div>
       <h3 className="mt-4 text-xl font-semibold tracking-tight">{post.title}</h3>
-      <p className="mt-3 text-sm leading-6 text-[var(--text-secondary)]">{post.excerpt}</p>
+      <p className="mt-3 text-sm leading-6 text-[var(--muted)]">{post.excerpt}</p>
       <div className="mt-5 flex flex-wrap gap-2">
         {post.tags.map((tag) => (
-          <span key={tag} className="rounded-full border border-[var(--border)] px-3 py-1 text-xs text-[var(--text-secondary)]">
+          <span key={tag} className="chip-neutral">
             {tag}
           </span>
         ))}
       </div>
-      <div className="mt-6 flex items-center justify-between text-sm text-[var(--text-secondary)]">
+      <div className="mt-auto flex items-center justify-between pt-6 text-sm text-[var(--muted)]">
         <span>{post.publishedAt}</span>
-        <Link href={`/blog/${post.slug}`} className="font-medium text-[var(--accent)] transition hover:text-[var(--accent-strong)]">
-          Read article
+        <Link href={`/blog/${post.slug}`} className="font-medium text-[var(--link)] hover:underline">
+          {readLabel} <span className="sr-only">: {post.title}</span>
         </Link>
       </div>
     </article>

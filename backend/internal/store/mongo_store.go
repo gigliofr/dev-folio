@@ -21,34 +21,38 @@ type MongoStore struct {
 	timeout time.Duration
 }
 
-func NewMongo(ctx context.Context, uri string, seed domain.Data, databaseName string) (*MongoStore, error) {
+// NewMongo usa un client già connesso (gokit/mongox) e inizializza il database
+// con il seed solo dove mancano i dati: le modifiche fatte dall'admin non
+// vengono mai sovrascritte ai riavvii.
+func NewMongo(ctx context.Context, client *mongo.Client, databaseName string, seed domain.Data) (*MongoStore, error) {
 	if databaseName == "" {
 		databaseName = defaultMongoDatabase
 	}
-
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
-	if err != nil {
-		return nil, err
-	}
-
-	if err := client.Ping(ctx, nil); err != nil {
-		_ = client.Disconnect(ctx)
-		return nil, err
-	}
-
 	store := &MongoStore{
 		client:  client,
 		db:      client.Database(databaseName),
 		seed:    seed,
 		timeout: 5 * time.Second,
 	}
-
 	if err := store.seedIfNeeded(ctx); err != nil {
-		_ = client.Disconnect(ctx)
 		return nil, err
 	}
-
 	return store, nil
+}
+
+// Ping verifica la raggiungibilità del database (usato da notifyx.Ops.Watch).
+func (s *MongoStore) Ping(ctx context.Context) error {
+	return s.client.Ping(ctx, nil)
+}
+
+// UpdateStats sostituisce le statistiche mostrate in home.
+func (s *MongoStore) UpdateStats(stats []domain.Stat) []domain.Stat {
+	ctx, cancel := s.context()
+	defer cancel()
+
+	stats = append([]domain.Stat{}, stats...)
+	_, _ = s.db.Collection("globals").ReplaceOne(ctx, bson.M{"_id": "stats"}, statsDocument{ID: "stats", Stats: stats}, options.Replace().SetUpsert(true))
+	return stats
 }
 
 func (s *MongoStore) Site() domain.Site {
@@ -229,13 +233,13 @@ func (s *MongoStore) DeletePost(slug string) bool {
 }
 
 func (s *MongoStore) seedIfNeeded(ctx context.Context) error {
-	if err := s.upsertDocument(ctx, "site", "site", siteDocument{ID: "site", Site: s.seed.Site}); err != nil {
+	if err := s.insertIfMissing(ctx, "site", "site", siteDocument{ID: "site", Site: s.seed.Site}); err != nil {
 		return err
 	}
-	if err := s.upsertDocument(ctx, "globals", "stats", statsDocument{ID: "stats", Stats: append([]domain.Stat(nil), s.seed.Stats...)}); err != nil {
+	if err := s.insertIfMissing(ctx, "globals", "stats", statsDocument{ID: "stats", Stats: append([]domain.Stat(nil), s.seed.Stats...)}); err != nil {
 		return err
 	}
-	if err := s.upsertDocument(ctx, "globals", "skills", skillsDocument{ID: "skills", Skills: append([]string(nil), s.seed.Skills...)}); err != nil {
+	if err := s.insertIfMissing(ctx, "globals", "skills", skillsDocument{ID: "skills", Skills: append([]string(nil), s.seed.Skills...)}); err != nil {
 		return err
 	}
 
@@ -283,8 +287,9 @@ func (s *MongoStore) seedIfNeeded(ctx context.Context) error {
 	return nil
 }
 
-func (s *MongoStore) upsertDocument(ctx context.Context, collectionName string, id string, payload any) error {
-	_, err := s.db.Collection(collectionName).ReplaceOne(ctx, bson.M{"_id": id}, payload, options.Replace().SetUpsert(true))
+// insertIfMissing scrive payload solo se il documento con quell'_id non esiste.
+func (s *MongoStore) insertIfMissing(ctx context.Context, collectionName string, id string, payload any) error {
+	_, err := s.db.Collection(collectionName).UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$setOnInsert": payload}, options.Update().SetUpsert(true))
 	return err
 }
 
@@ -351,7 +356,7 @@ func (s *MongoStore) slugExists(ctx context.Context, collectionName string, slug
 func (s *MongoStore) SaveContactSubmission(submission domain.ContactSubmission) error {
 	ctx, cancel := s.context()
 	defer cancel()
-	
+
 	submission.CreatedAt = time.Now()
 	_, err := s.db.Collection("contact_submissions").InsertOne(ctx, submission)
 	return err
@@ -360,13 +365,13 @@ func (s *MongoStore) SaveContactSubmission(submission domain.ContactSubmission) 
 func (s *MongoStore) ListContactSubmissions() []domain.ContactSubmission {
 	ctx, cancel := s.context()
 	defer cancel()
-	
+
 	cursor, err := s.db.Collection("contact_submissions").Find(ctx, bson.M{})
 	if err != nil {
 		return []domain.ContactSubmission{}
 	}
 	defer cursor.Close(ctx)
-	
+
 	var submissions []domain.ContactSubmission
 	if err := cursor.All(ctx, &submissions); err != nil {
 		return []domain.ContactSubmission{}
@@ -391,7 +396,7 @@ type siteDocument struct {
 }
 
 type statsDocument struct {
-	ID    string       `bson:"_id" json:"-"`
+	ID    string        `bson:"_id" json:"-"`
 	Stats []domain.Stat `bson:"stats" json:"stats"`
 }
 

@@ -1,106 +1,57 @@
 'use client';
 
 import { useState } from 'react';
-import { submitContact } from '@/lib/backend';
+import { submitContact } from '@/lib/admin-api';
+import type { Dictionary } from '@/lib/i18n';
 
-export function ContactForm() {
-  const [formData, setFormData] = useState({ name: '', email: '', message: '' });
-  const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
+export function ContactForm({ t }: { t: Dictionary['contact'] }) {
+  const [form, setForm] = useState({ name: '', email: '', message: '', website: '' });
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [loading, setLoading] = useState(false);
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-    const { name, value } = e.target;
-    setFormData((prev) => ({ ...prev, [name]: value }));
-  };
+  const update = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setForm((f) => ({ ...f, [e.target.name]: e.target.value }));
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setIsLoading(true);
-    setMessage(null);
-
-    const success = await submitContact(formData.name, formData.email, formData.message);
-
-    if (success) {
-      setMessage({ type: 'success', text: 'Thank you! We received your message.' });
-      setFormData({ name: '', email: '', message: '' });
+    setLoading(true);
+    setResult(null);
+    const status = await submitContact(form);
+    if (status === 201) {
+      setResult({ ok: true, text: t.ok });
+      setForm({ name: '', email: '', message: '', website: '' });
     } else {
-      setMessage({ type: 'error', text: 'Failed to send message. Please try again later.' });
+      setResult({ ok: false, text: status === 429 ? t.rateLimited : status === 400 ? t.invalid : t.error });
     }
-
-    setIsLoading(false);
-  };
+    setLoading(false);
+  }
 
   return (
-    <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-8">
-      <form onSubmit={handleSubmit} className="space-y-4" aria-busy={isLoading}>
+    <div className="card p-6 md:p-8">
+      <form onSubmit={onSubmit} className="space-y-5" aria-busy={loading}>
         <div>
-          <label htmlFor="contact-name" className="mb-2 block text-sm font-medium text-[var(--text-primary)]">Name</label>
-          <input
-            id="contact-name"
-            type="text"
-            name="name"
-            value={formData.name}
-            onChange={handleChange}
-            placeholder="Your name"
-            className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-2 text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
-            required
-            autoComplete="name"
-            disabled={isLoading}
-          />
+          <label htmlFor="contact-name" className="label">{t.name}</label>
+          <input id="contact-name" name="name" value={form.name} onChange={update} placeholder={t.namePlaceholder} className="field" required maxLength={120} autoComplete="name" disabled={loading} />
         </div>
-
         <div>
-          <label htmlFor="contact-email" className="mb-2 block text-sm font-medium text-[var(--text-primary)]">Email</label>
-          <input
-            id="contact-email"
-            type="email"
-            name="email"
-            value={formData.email}
-            onChange={handleChange}
-            placeholder="your.email@example.com"
-            className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-2 text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
-            required
-            autoComplete="email"
-            disabled={isLoading}
-          />
+          <label htmlFor="contact-email" className="label">{t.email}</label>
+          <input id="contact-email" type="email" name="email" value={form.email} onChange={update} placeholder={t.emailPlaceholder} className="field" required autoComplete="email" disabled={loading} />
         </div>
-
         <div>
-          <label htmlFor="contact-message" className="mb-2 block text-sm font-medium text-[var(--text-primary)]">Message</label>
-          <textarea
-            id="contact-message"
-            name="message"
-            value={formData.message}
-            onChange={handleChange}
-            placeholder="Your message..."
-            rows={5}
-            className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-2 text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
-            required
-            minLength={10}
-            disabled={isLoading}
-          />
+          <label htmlFor="contact-message" className="label">{t.message}</label>
+          <textarea id="contact-message" name="message" value={form.message} onChange={update} placeholder={t.messagePlaceholder} rows={6} className="field" required minLength={10} maxLength={5000} disabled={loading} />
         </div>
-
-        <button
-          type="submit"
-          disabled={isLoading}
-          className="w-full rounded-lg bg-[var(--accent)] px-6 py-3 font-medium text-[var(--bg)] transition-opacity hover:opacity-90 disabled:opacity-50"
-        >
-          {isLoading ? 'Sending...' : 'Send Message'}
+        {/* Campo trappola per i bot: invisibile e fuori dal tab order. */}
+        <div aria-hidden="true" className="absolute -left-[9999px] h-0 overflow-hidden">
+          <label htmlFor="contact-website">Website</label>
+          <input id="contact-website" name="website" value={form.website} onChange={update} tabIndex={-1} autoComplete="off" />
+        </div>
+        <button type="submit" disabled={loading} className="btn-primary w-full">
+          {loading ? t.sending : t.send}
         </button>
       </form>
-
-      {message && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`mt-4 rounded-lg border p-4 text-sm ${
-            message.type === 'success'
-              ? 'border-green-900/50 bg-green-900/20 text-green-400'
-              : 'border-red-900/50 bg-red-900/20 text-red-400'
-          }`}
-        >
-          {message.text}
+      {result && (
+        <div role="status" aria-live="polite" className={`mt-4 ${result.ok ? 'notice-success' : 'notice-error'}`}>
+          {result.text}
         </div>
       )}
     </div>

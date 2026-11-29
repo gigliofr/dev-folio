@@ -1,50 +1,53 @@
 import type { Metadata } from 'next';
-import { Inter, JetBrains_Mono } from 'next/font/google';
+import '@fontsource-variable/inter';
+import '@fontsource-variable/manrope';
+import '@fontsource/ibm-plex-sans/400.css';
+import '@fontsource/ibm-plex-sans/500.css';
+import '@fontsource/ibm-plex-sans/600.css';
+import '@fontsource-variable/source-serif-4';
+import '@fontsource-variable/fraunces';
+import '@fontsource-variable/jetbrains-mono';
 import './globals.css';
 import { ThemeProvider } from '@/components/theme-provider';
 import { SiteFooter } from '@/components/layout/site-footer';
 import { SiteHeader } from '@/components/layout/site-header';
-import { site } from '@/lib/site';
+import { getLocale, getSite } from '@/lib/api';
+import { dictionary } from '@/lib/i18n';
+import { siteUrl } from '@/lib/site';
+import { themeInitScript, themeStyle } from '@/lib/theme';
 
-const inter = Inter({ subsets: ['latin'], variable: '--font-sans' });
-const jetBrainsMono = JetBrains_Mono({ subsets: ['latin'], variable: '--font-mono' });
-
-export const metadata: Metadata = {
-  metadataBase: new URL(site.url),
-  title: {
-    default: site.name,
-    template: `%s | ${site.name}`
-  },
-  description: site.description,
-  openGraph: {
-    title: site.name,
+export async function generateMetadata(): Promise<Metadata> {
+  const [site, locale] = await Promise.all([getSite(), getLocale()]);
+  return {
+    metadataBase: new URL(siteUrl),
+    title: { default: `${site.name} | ${site.tagline}`, template: `%s | ${site.name}` },
     description: site.description,
-    url: site.url,
-    siteName: site.name,
-    type: 'website'
-  },
-  twitter: {
-    card: 'summary_large_image',
-    title: site.name,
-    description: site.description
-  }
-};
+    openGraph: { title: site.name, description: site.description, url: siteUrl, siteName: site.name, type: 'website', locale },
+    twitter: { card: 'summary_large_image', title: site.name, description: site.description },
+    icons: site.logoUrl ? { icon: site.logoUrl } : undefined
+  };
+}
 
-export default function RootLayout({ children }: Readonly<{ children: import('react').ReactNode }>) {
+export default async function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  const [site, locale] = await Promise.all([getSite(), getLocale()]);
+  const t = dictionary(locale);
+
   return (
-    <html lang="it" suppressHydrationWarning>
-      <body className={`${inter.variable} ${jetBrainsMono.variable} font-sans antialiased`}>
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `(() => { try { const theme = localStorage.getItem('devfolio-theme'); const preferred = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; document.documentElement.dataset.theme = theme === 'dark' || theme === 'light' ? theme : preferred; } catch (error) {} })();`
-          }}
-        />
-        <ThemeProvider>
-          <div className="relative isolate min-h-screen">
-            <div className="absolute inset-x-0 top-0 -z-10 h-[32rem] bg-[radial-gradient(circle_at_top,_rgba(26,86,219,0.16),_transparent_46%)]" />
-            <SiteHeader />
-            <main>{children}</main>
-            <SiteFooter />
+    <html lang={locale} data-radius={site.theme?.radius ?? 'md'} style={themeStyle(site)} suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeInitScript(site.theme?.defaultMode ?? 'system') }} />
+      </head>
+      <body className="font-sans antialiased">
+        <ThemeProvider defaultMode={site.theme?.defaultMode ?? 'system'}>
+          <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[60] focus:rounded-control focus:bg-[var(--surface)] focus:px-4 focus:py-2">
+            Skip to content
+          </a>
+          <div className="flex min-h-screen flex-col">
+            <SiteHeader site={site} locale={locale} t={t} />
+            <main id="main" className="flex-1">
+              {children}
+            </main>
+            <SiteFooter site={site} t={t} />
           </div>
         </ThemeProvider>
       </body>

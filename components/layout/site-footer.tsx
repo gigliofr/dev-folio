@@ -1,36 +1,52 @@
 import Link from 'next/link';
-import { navItems, socialLinks, site } from '@/lib/site';
+import type { Dictionary } from '@/lib/i18n';
+import { navItems } from '@/lib/nav';
+import type { Site } from '@/lib/site';
 
-export function SiteFooter() {
+export function SiteFooter({ site, t }: { site: Site; t: Dictionary }) {
+  const year = new Date().getFullYear();
+  const owner = site.owner?.name || site.name;
+
   return (
-    <footer className="mt-20 border-t border-[var(--border)] bg-[var(--surface)]">
-      <div className="container-shell grid gap-8 py-10 md:grid-cols-[1.5fr_1fr_1fr]">
-        <div className="space-y-4">
-          <p className="text-lg font-semibold">{site.name}</p>
-          <p className="max-w-md text-sm leading-6 text-[var(--text-secondary)]">{site.description}</p>
+    <footer className="mt-24 border-t border-[var(--line)] bg-[var(--surface)]">
+      <div className="container-shell grid gap-10 py-12 md:grid-cols-[1.6fr_1fr_1fr]">
+        <div className="space-y-3">
+          <p className="text-base font-semibold">{site.name}</p>
+          <p className="max-w-md text-sm leading-6 text-[var(--muted)]">{site.description}</p>
         </div>
 
         <div>
-          <p className="mb-3 text-sm font-semibold uppercase tracking-[0.2em] text-[var(--text-secondary)]">Explore</p>
-          <div className="flex flex-col gap-2 text-sm">
-            {navItems.map((item) => (
-              <Link key={item.href} href={item.href} className="text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]">
-                {item.label}
-              </Link>
+          <p className="mb-3 text-xs font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">{t.footer.explore}</p>
+          <ul className="space-y-2 text-sm">
+            {navItems(site, t).map((item) => (
+              <li key={item.href}>
+                <Link href={item.href} className="text-[var(--muted)] transition hover:text-[var(--text)]">
+                  {item.label}
+                </Link>
+              </li>
             ))}
-          </div>
+          </ul>
         </div>
 
-        <div>
-          <p className="mb-3 text-sm font-semibold uppercase tracking-[0.2em] text-[var(--text-secondary)]">Social</p>
-          <div className="flex flex-col gap-2 text-sm">
-            {socialLinks.map((item) => (
-              <a key={item.href} href={item.href} className="text-[var(--text-secondary)] transition hover:text-[var(--text-primary)]">
-                {item.label}
-              </a>
-            ))}
+        {site.social?.length > 0 && (
+          <div>
+            <p className="mb-3 text-xs font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">{t.footer.social}</p>
+            <ul className="space-y-2 text-sm">
+              {site.social.map((link) => (
+                <li key={link.url}>
+                  <a href={link.url} target={link.url.startsWith('mailto:') ? undefined : '_blank'} rel="noopener noreferrer me" className="text-[var(--muted)] transition hover:text-[var(--text)]">
+                    {link.label || link.kind}
+                  </a>
+                </li>
+              ))}
+            </ul>
           </div>
-        </div>
+        )}
+      </div>
+      <div className="border-t border-[var(--line)]">
+        <p className="container-shell py-5 text-xs text-[var(--muted)]">
+          © {year} {owner}. {t.footer.rights}
+        </p>
       </div>
     </footer>
   );

@@ -1,79 +1,104 @@
 package server
 
 import (
-	"fmt"
+	"bytes"
+	"errors"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
+	"path"
 	"strings"
-	"time"
+
+	"github.com/gigliofr/gokit/httpx"
+	"github.com/gigliofr/gokit/storagex"
 )
 
+// Tipi ammessi, riconosciuti dal contenuto del file (non dal nome né
+// dall'header inviato dal browser). SVG escluso: può contenere script.
+var uploadTypes = map[string]string{
+	"image/jpeg":      ".jpg",
+	"image/png":       ".png",
+	"image/webp":      ".webp",
+	"image/gif":       ".gif",
+	"application/pdf": ".pdf",
+}
+
+var extTypes = map[string]string{
+	".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif", ".pdf": "application/pdf",
+}
+
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	if s.cfg.Files == nil {
+		httpx.Error(w, http.StatusServiceUnavailable, "upload non configurato")
 		return
 	}
-
-	// Require admin authentication
-	if !s.requireAdmin(w, r) {
-		return
-	}
-
-	// Parse multipart form (max 10MB)
-	if err := r.ParseMultipartForm(10 << 20); err != nil {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid form data"})
-		return
-	}
-
-	// Get the file from form
-	file, handler, err := r.FormFile("file")
+	limit := s.cfg.MaxUploadMB << 20
+	r.Body = http.MaxBytesReader(w, r.Body, limit+(1<<20))
+	file, _, err := r.FormFile("file")
 	if err != nil {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "file field required"})
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "file troppo grande")
+			return
+		}
+		httpx.Error(w, http.StatusBadRequest, "campo file obbligatorio")
 		return
 	}
 	defer file.Close()
 
-	// Validate file type
-	allowedTypes := map[string]bool{
-		"image/jpeg": true,
-		"image/png":  true,
-		"image/webp": true,
-		"image/gif":  true,
-	}
-
-	if !allowedTypes[handler.Header.Get("Content-Type")] {
-		s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "only image files allowed"})
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(file, head)
+	head = head[:n]
+	mimeType := http.DetectContentType(head)
+	ext, ok := uploadTypes[mimeType]
+	if !ok {
+		httpx.Error(w, http.StatusUnsupportedMediaType, "sono ammessi solo immagini (jpg, png, webp, gif) e PDF")
 		return
 	}
-
-	// Create uploads directory if it doesn't exist
-	uploadDir := "public/uploads"
-	if err := os.MkdirAll(uploadDir, 0755); err != nil {
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create upload directory"})
-		return
-	}
-
-	// Generate unique filename
-	ext := filepath.Ext(handler.Filename)
-	filename := fmt.Sprintf("upload_%d%s", time.Now().UnixNano(), ext)
-	filepath := filepath.Join(uploadDir, filename)
-
-	// Save file
-	dst, err := os.Create(filepath)
+	obj, err := s.cfg.Files.Put(r.Context(), storagex.NewKey(ext), io.MultiReader(bytes.NewReader(head), file))
 	if err != nil {
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save file"})
+		if errors.Is(err, storagex.ErrTooLarge) {
+			httpx.Error(w, http.StatusRequestEntityTooLarge, "file troppo grande")
+			return
+		}
+		s.log.Error("salvataggio upload fallito", "err", err)
+		httpx.Error(w, http.StatusInternalServerError, "impossibile salvare il file")
 		return
 	}
-	defer dst.Close()
+	httpx.JSON(w, http.StatusCreated, map[string]string{
+		"url":         "/uploads/" + obj.Key,
+		"key":         obj.Key,
+		"contentType": mimeType,
+	})
+}
 
-	if _, err := io.Copy(dst, file); err != nil {
-		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not write file"})
+func (s *Server) handleServeUpload(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	if s.cfg.Files == nil || !storagex.ValidKey(key) {
+		httpx.Error(w, http.StatusNotFound, "file non trovato")
 		return
 	}
-
-	// Return relative URL
-	url := strings.TrimPrefix(strings.ReplaceAll(filepath, "\\", "/"), "public")
-	s.writeJSON(w, http.StatusOK, map[string]string{"url": url})
+	ct, ok := extTypes[strings.ToLower(path.Ext(key))]
+	if !ok {
+		httpx.Error(w, http.StatusNotFound, "file non trovato")
+		return
+	}
+	rc, err := s.cfg.Files.Open(r.Context(), key)
+	if err != nil {
+		httpx.Error(w, http.StatusNotFound, "file non trovato")
+		return
+	}
+	defer rc.Close()
+	h := w.Header()
+	h.Set("Content-Type", ct)
+	// Le chiavi sono UUID: il contenuto di una chiave non cambia mai.
+	h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	if ct == "application/pdf" {
+		// Il visualizzatore PDF del browser non funziona con default-src 'none'.
+		h.Del("Content-Security-Policy")
+		h.Set("Content-Disposition", "inline")
+	}
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.Copy(w, rc)
 }

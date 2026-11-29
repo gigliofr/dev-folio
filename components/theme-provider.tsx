@@ -1,38 +1,39 @@
-"use client";
+'use client';
 
 import type { ReactNode } from 'react';
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 
-type Theme = 'light' | 'dark';
+type Mode = 'light' | 'dark';
 
-type ThemeContextValue = {
-  theme: Theme;
-  setTheme: (theme: Theme) => void;
-  toggleTheme: () => void;
-};
+type ThemeContextValue = { theme: Mode; toggleTheme: () => void };
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
-export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setThemeState] = useState<Theme>('light');
+function initialMode(defaultMode: string): Mode {
+  const current = document.documentElement.dataset.theme;
+  if (current === 'light' || current === 'dark') return current;
+  if (defaultMode === 'light' || defaultMode === 'dark') return defaultMode;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
 
-  useEffect(() => {
-    const storedTheme = window.localStorage.getItem('devfolio-theme');
-    const preferredTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    const initialTheme = storedTheme === 'light' || storedTheme === 'dark' ? storedTheme : preferredTheme;
-    setThemeState(initialTheme);
-  }, []);
+export function ThemeProvider({ children, defaultMode = 'system' }: { children: ReactNode; defaultMode?: string }) {
+  const [theme, setTheme] = useState<Mode>('light');
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    window.localStorage.setItem('devfolio-theme', theme);
-  }, [theme]);
+  useEffect(() => setTheme(initialMode(defaultMode)), [defaultMode]);
 
   const value = useMemo<ThemeContextValue>(
     () => ({
       theme,
-      setTheme: setThemeState,
-      toggleTheme: () => setThemeState((currentTheme) => (currentTheme === 'light' ? 'dark' : 'light'))
+      toggleTheme: () => {
+        const next: Mode = theme === 'light' ? 'dark' : 'light';
+        setTheme(next);
+        document.documentElement.dataset.theme = next;
+        try {
+          window.localStorage.setItem('devfolio-theme', next);
+        } catch {
+          // archiviazione non disponibile: la scelta vale solo per questa pagina
+        }
+      }
     }),
     [theme]
   );
@@ -42,10 +43,6 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
 export function useTheme() {
   const context = useContext(ThemeContext);
-
-  if (!context) {
-    throw new Error('useTheme must be used within ThemeProvider');
-  }
-
+  if (!context) throw new Error('useTheme must be used within ThemeProvider');
   return context;
 }

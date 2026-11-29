@@ -1,56 +1,98 @@
+# CI uniforme dei progetti (heroquest-studio, mana-wise, qr-menu, quota-zero, visto-easy, dev-folio).
+# Solo controlli: il deploy lo fa Coolify tramite l'integrazione GitHub, indipendentemente da questo workflow.
+# Job standard: Go (test; gofmt e vet bloccanti solo se STRICT_LINT=true), Web (se c'è un frontend), Docker (build senza push).
+# dev-folio ha il backend in backend/ e il frontend Next.js nella radice.
+
 name: CI
 
 on:
   push:
+    branches: ["main", "master"]
   pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  STRICT_LINT: "true"
 
 jobs:
-  frontend:
+  go:
+    name: Go
     runs-on: ubuntu-latest
-
+    defaults:
+      run:
+        working-directory: backend
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-go@v5
         with:
-          node-version: 20
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      - name: Formattazione (gofmt)
+        continue-on-error: ${{ env.STRICT_LINT != 'true' }}
+        run: |
+          files=$(gofmt -l $(git ls-files '*.go'))
+          if [ -n "$files" ]; then echo "::warning::File da formattare con gofmt:"; echo "$files"; exit 1; fi
+
+      - name: Vet
+        continue-on-error: ${{ env.STRICT_LINT != 'true' }}
+        run: go vet ./...
+
+  web:
+    name: Web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
           cache: npm
 
-      - name: Install dependencies
+      - name: Install
         run: npm ci
-
-      - name: Install Playwright browsers
-        run: npx playwright install --with-deps chromium
 
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build frontend
+      - name: Build
         run: npm run build
 
-      - name: Run e2e tests
+      # I runner ubuntu-latest hanno già Google Chrome: nessun download del browser di Playwright.
+      - name: E2E
+        env:
+          PW_CHANNEL: chrome
         run: npm run test:e2e
 
-  backend:
+  docker:
+    name: Docker
     runs-on: ubuntu-latest
-
-    defaults:
-      run:
-        working-directory: backend
-
+    strategy:
+      matrix:
+        include:
+          - name: api
+            context: backend
+          - name: web
+            context: .
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build del Dockerfile ${{ matrix.name }} (senza push)
+        uses: docker/build-push-action@v6
         with:
-          go-version: '1.22'
-
-      - name: Run backend tests
-        run: go test ./...
-
-      - name: Build backend
-        run: go build ./cmd/devfolio-api
+          context: ${{ matrix.context }}
+          push: false
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

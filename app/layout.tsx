@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import Script from 'next/script';
 import '@fontsource-variable/inter';
 import '@fontsource-variable/manrope';
 import '@fontsource/ibm-plex-sans/400.css';
@@ -50,6 +51,7 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
             <SiteFooter site={site} t={t} />
           </div>
         </ThemeProvider>
+        <Script src="https://edge.geniuscrafters.it/m.js" strategy="afterInteractive" />
       </body>
     </html>
   );

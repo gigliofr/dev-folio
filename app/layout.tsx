@@ -25,7 +25,10 @@ export async function generateMetadata(): Promise<Metadata> {
     description: site.description,
     openGraph: { title: site.name, description: site.description, url: siteUrl, siteName: site.name, type: 'website', locale },
     twitter: { card: 'summary_large_image', title: site.name, description: site.description },
-    icons: site.logoUrl ? { icon: site.logoUrl } : undefined
+    icons: {
+      icon: site.logoUrl || '/icon.svg',
+      apple: site.logoUrl || '/icon.svg'
+    }
   };
 }
 

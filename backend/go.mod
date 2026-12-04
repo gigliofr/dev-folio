@@ -3,7 +3,7 @@ module devfolio/backend
 go 1.26.0
 
 require (
-	github.com/gigliofr/gokit v0.7.0
+	github.com/gigliofr/gokit v0.7.1
 	go.mongodb.org/mongo-driver v1.17.10
 )
 

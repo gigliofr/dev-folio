@@ -4,16 +4,17 @@ import { getLocale, getPostBySlug, getSite } from '@/lib/api';
 import { dictionary } from '@/lib/i18n';
 import { isVisible } from '@/lib/site';
 
-type Props = { params: { slug: string } };
+type Props = { params: Promise<{ slug: string }> };
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  const post = await getPostBySlug(params.slug);
+  const { slug } = await params;
+  const post = await getPostBySlug(slug);
   if (!post) return {};
   return { title: post.title, description: post.excerpt, openGraph: { type: 'article' } };
 }
 
 export default async function PostPage({ params }: Props) {
-  const [site, locale, post] = await Promise.all([getSite(), getLocale(), getPostBySlug(params.slug)]);
+  const [site, locale, post] = await Promise.all([getSite(), getLocale(), getPostBySlug((await params).slug)]);
   if (!post || !isVisible(site, 'blog')) notFound();
   const t = dictionary(locale).blog;
 

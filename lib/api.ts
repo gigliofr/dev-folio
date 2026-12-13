@@ -30,9 +30,9 @@ export const getBaseSite = cache(() => get<Site>('/api/v1/site', fallbackSite));
 export const getLocale = cache(async (): Promise<Locale> => {
   const site = await getBaseSite();
   const enabled = (site.locales?.enabled?.length ? site.locales.enabled : LOCALES) as Locale[];
-  const fromCookie = cookies().get(LOCALE_COOKIE)?.value as Locale | undefined;
+  const fromCookie = (await cookies()).get(LOCALE_COOKIE)?.value as Locale | undefined;
   if (fromCookie && enabled.includes(fromCookie)) return fromCookie;
-  const accept = headers().get('accept-language') ?? '';
+  const accept = (await headers()).get('accept-language') ?? '';
   for (const part of accept.split(',')) {
     const code = part.trim().slice(0, 2).toLowerCase() as Locale;
     if (enabled.includes(code)) return code;

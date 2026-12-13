@@ -2,6 +2,8 @@ module devfolio/backend
 
 go 1.26.0
 
+toolchain go1.26.12
+
 require (
 	github.com/gigliofr/gokit v0.8.0
 	go.mongodb.org/mongo-driver v1.17.10

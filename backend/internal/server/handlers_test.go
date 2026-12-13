@@ -562,7 +562,6 @@ func TestContactRateLimitPerIP(t *testing.T) {
 	}
 }
 
-
 // Un CF-Connecting-IP inventato non deve dare un IP nuovo a ogni richiesta:
 // dietro Traefik vale solo se il peer è un indirizzo Cloudflare (gokit v0.8.0).
 func TestContactRateLimitIgnoresSpoofedCFConnectingIP(t *testing.T) {

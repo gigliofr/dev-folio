@@ -5,16 +5,17 @@ import { getLocale, getProjectBySlug, getSite } from '@/lib/api';
 import { dictionary } from '@/lib/i18n';
 import { isVisible } from '@/lib/site';
 
-type Props = { params: { slug: string } };
+type Props = { params: Promise<{ slug: string }> };
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  const project = await getProjectBySlug(params.slug);
+  const { slug } = await params;
+  const project = await getProjectBySlug(slug);
   if (!project) return {};
   return { title: project.title, description: project.descriptionShort, openGraph: { images: project.image ? [project.image] : undefined } };
 }
 
 export default async function ProjectPage({ params }: Props) {
-  const [site, locale, project] = await Promise.all([getSite(), getLocale(), getProjectBySlug(params.slug)]);
+  const [site, locale, project] = await Promise.all([getSite(), getLocale(), getProjectBySlug((await params).slug)]);
   if (!project || !isVisible(site, 'projects')) notFound();
   const t = dictionary(locale).projects;
 
